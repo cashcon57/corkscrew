@@ -54,9 +54,53 @@ fn rate_limited_from(response: &reqwest::Response) -> CollectionsError {
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok());
+    rate_limited_error(header)
+}
+
+fn rate_limited_error(retry_after: Option<&str>) -> CollectionsError {
     CollectionsError::RateLimited {
-        retry_after: crate::nexus::backoff_for_429(header, 5).as_secs(),
+        retry_after: crate::nexus::backoff_for_429(retry_after, 5).as_secs(),
     }
+}
+
+/// Error for a failed bundle request. A 429 is `RateLimited` (so the install
+/// stops instead of using default FOMOD choices); anything else keeps the
+/// existing message.
+fn bundle_status_error(
+    what: &str,
+    status: reqwest::StatusCode,
+    retry_after: Option<&str>,
+) -> CollectionsError {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        rate_limited_error(retry_after)
+    } else {
+        CollectionsError::GraphQL(format!("{what} failed: HTTP {status}"))
+    }
+}
+
+/// Send a bundle request: through the shared Nexus gate when `url` is the
+/// Nexus API, directly for CDN hosts. Non-success statuses become errors.
+async fn send_bundle_request(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    what: &str,
+) -> Result<reqwest::Response, CollectionsError> {
+    let response = if crate::nexus::is_nexus_api_url(url) {
+        crate::nexus::send_gated(request)
+            .await
+            .map_err(nexus_to_collections_error)?
+    } else {
+        request.send().await?
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        return Err(bundle_status_error(what, status, retry_after));
+    }
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1351,22 +1395,7 @@ pub async fn fetch_collection_bundle(
 
     // Relative paths resolve to the Nexus API and share its rate limit;
     // absolute CDN URLs are plain file downloads and aren't gated.
-    let response = if crate::nexus::is_nexus_api_url(&download_url) {
-        crate::nexus::send_gated(request)
-            .await
-            .map_err(nexus_to_collections_error)?
-    } else {
-        request.send().await?
-    };
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(rate_limited_from(&response));
-    }
-    if !response.status().is_success() {
-        return Err(CollectionsError::GraphQL(format!(
-            "Bundle download failed: HTTP {}",
-            response.status()
-        )));
-    }
+    let response = send_bundle_request(request, &download_url, "Bundle download").await?;
 
     let bytes = response.bytes().await?;
 
@@ -1410,13 +1439,8 @@ pub async fn fetch_collection_bundle(
                 redirect_request = redirect_request.header("apikey", key);
             }
         }
-        let redirect_resp = redirect_request.send().await?;
-        if !redirect_resp.status().is_success() {
-            return Err(CollectionsError::GraphQL(format!(
-                "Bundle redirect download failed: HTTP {}",
-                redirect_resp.status()
-            )));
-        }
+        let redirect_resp =
+            send_bundle_request(redirect_request, real_url, "Bundle redirect download").await?;
         redirect_resp.bytes().await?
     } else {
         bytes
@@ -1760,6 +1784,31 @@ fn classify_external_source(resource_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_429_is_rate_limited_other_failures_keep_their_message() {
+        let err = bundle_status_error(
+            "Bundle redirect download",
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some("120"),
+        );
+        assert!(matches!(err, CollectionsError::RateLimited { retry_after: 120 }));
+        let err = bundle_status_error(
+            "Bundle redirect download",
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            None,
+        );
+        assert!(matches!(err, CollectionsError::RateLimited { retry_after: 5 }));
+        let err = bundle_status_error(
+            "Bundle download",
+            reqwest::StatusCode::FORBIDDEN,
+            None,
+        );
+        assert_eq!(
+            err.to_string(),
+            "GraphQL error: Bundle download failed: HTTP 403 Forbidden"
+        );
+    }
 
     #[test]
     fn gate_rate_limit_maps_to_rate_limited_and_is_not_retried() {

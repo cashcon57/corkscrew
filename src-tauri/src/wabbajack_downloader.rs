@@ -54,6 +54,11 @@ pub enum WjDownloadError {
     Cancelled,
     #[error("Download stalled after {secs}s with no progress")]
     Stalled { secs: u64 },
+    /// Nexus answered 429 or the shared gate refused to wait. Same text as
+    /// `NEXUS_RATE_LIMITED_MSG`; `retry_after` is kept out of the message
+    /// (see there) and used to size the retry pause.
+    #[error("HTTP 429: Nexus API rate limited, waiting before more requests")]
+    RateLimited { retry_after: u64 },
 }
 
 /// Error text for a Nexus rate limit (a 429 or a shared-gate rejection).
@@ -61,6 +66,7 @@ pub enum WjDownloadError {
 /// backoff and the installer classifies it as rate-limited. It has no other
 /// numbers: failures are classified by substring, so quota counts like
 /// "1404" would otherwise read as a 404/403/500.
+#[cfg(test)]
 pub(crate) const NEXUS_RATE_LIMITED_MSG: &str =
     "HTTP 429: Nexus API rate limited, waiting before more requests";
 
@@ -68,8 +74,8 @@ pub(crate) const NEXUS_RATE_LIMITED_MSG: &str =
 fn nexus_gate_error(e: crate::nexus::NexusError) -> WjDownloadError {
     match e {
         crate::nexus::NexusError::Http(e) => WjDownloadError::Http(e),
-        crate::nexus::NexusError::RateLimited { .. } => {
-            WjDownloadError::Other(NEXUS_RATE_LIMITED_MSG.into())
+        crate::nexus::NexusError::RateLimited { retry_after, .. } => {
+            WjDownloadError::RateLimited { retry_after }
         }
         other => WjDownloadError::Other(other.to_string()),
     }
@@ -174,6 +180,26 @@ impl WjDownloader {
         self.cancel_token = Some(token);
     }
 
+    /// Sleep for `delay`, waking every 500ms to check the cancel token.
+    /// Returns `false` if cancelled.
+    async fn sleep_unless_cancelled(&self, delay: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            if self
+                .cancel_token
+                .as_ref()
+                .is_some_and(|t| t.load(Ordering::Relaxed))
+            {
+                return false;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(500))).await;
+        }
+    }
+
     /// The directory this downloader writes archives into. Lets callers
     /// distinguish this install's downloads from shared-cache paths resolved
     /// via the download registry.
@@ -228,7 +254,13 @@ impl WjDownloader {
             .map_err(nexus_gate_error)?;
 
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(WjDownloadError::Other(NEXUS_RATE_LIMITED_MSG.into()));
+            let header = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            return Err(WjDownloadError::RateLimited {
+                retry_after: crate::nexus::backoff_for_429(header, 5).as_secs(),
+            });
         }
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -592,18 +624,18 @@ impl WjDownloader {
                     {
                         break 'retry Err(last_err.unwrap_or(WjDownloadError::Cancelled));
                     }
-                    let delay = std::cmp::min(
-                        RETRY_BASE_DELAY_MS * (1u64 << (attempt - 1)),
-                        MAX_BACKOFF_SECS * 1000,
-                    );
+                    let delay = retry_delay(attempt, last_err.as_ref());
                     log::warn!(
                         "Retry {}/{} for '{}' after {}ms",
                         attempt,
                         MAX_DOWNLOAD_RETRIES,
                         name,
-                        delay,
+                        delay.as_millis(),
                     );
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    // A rate-limit pause can be minutes long; stay cancellable.
+                    if !self.sleep_unless_cancelled(delay).await {
+                        break 'retry Err(last_err.unwrap_or(WjDownloadError::Cancelled));
+                    }
                 }
 
                 let try_result = match &archive.state {
@@ -1448,6 +1480,29 @@ impl WjDownloader {
 
 /// Returns true for transient errors that are worth retrying (network, IO).
 /// Permanent HTTP status codes (401, 403, 404, 410) are NOT retried.
+/// Longest pause before retrying a rate-limited archive; matches the shared
+/// Nexus gate's cooldown cap.
+const MAX_RATE_LIMIT_PAUSE: Duration = Duration::from_secs(15 * 60);
+
+/// Pause before retry `attempt` (1-based). Exponential backoff, except after
+/// a rate limit: then wait at least until the shared cooldown ends, so the
+/// retries aren't spent on immediate gate rejections and the archive isn't
+/// marked failed before the cooldown is over.
+fn retry_delay(attempt: u32, last_err: Option<&WjDownloadError>) -> Duration {
+    let backoff = Duration::from_millis(std::cmp::min(
+        RETRY_BASE_DELAY_MS * (1u64 << (attempt.saturating_sub(1)).min(16)),
+        MAX_BACKOFF_SECS * 1000,
+    ));
+    match last_err {
+        Some(WjDownloadError::RateLimited { retry_after }) => {
+            // +1s so the retry lands just after the cooldown, not on its edge.
+            let cooldown = Duration::from_secs(retry_after.saturating_add(1));
+            backoff.max(cooldown).min(MAX_RATE_LIMIT_PAUSE)
+        }
+        _ => backoff,
+    }
+}
+
 fn is_transient_error(e: &WjDownloadError) -> bool {
     match e {
         WjDownloadError::Http(req_err) => {
@@ -1492,6 +1547,7 @@ fn is_transient_error(e: &WjDownloadError) -> bool {
                 || msg.contains("network")
         }
         WjDownloadError::Stalled { .. } => true,
+        WjDownloadError::RateLimited { .. } => true,
         _ => false,
     }
 }
@@ -1834,6 +1890,50 @@ fn remap_cdn_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_retry_waits_out_the_shared_cooldown() {
+        let limited = |retry_after| WjDownloadError::RateLimited { retry_after };
+        // Normal backoff is untouched.
+        assert_eq!(retry_delay(1, None), Duration::from_millis(2000));
+        assert_eq!(retry_delay(3, None), Duration::from_millis(8000));
+        assert_eq!(retry_delay(7, None), Duration::from_secs(MAX_BACKOFF_SECS));
+        let other = WjDownloadError::Other("connection reset".into());
+        assert_eq!(retry_delay(1, Some(&other)), Duration::from_millis(2000));
+        // A rate limit waits at least the remaining cooldown.
+        assert_eq!(retry_delay(1, Some(&limited(300))), Duration::from_secs(301));
+        // Short cooldowns don't shorten the normal backoff.
+        assert_eq!(retry_delay(5, Some(&limited(3))), Duration::from_secs(32));
+        // Capped at the gate's maximum cooldown, even for absurd values.
+        assert_eq!(retry_delay(1, Some(&limited(u64::MAX))), MAX_RATE_LIMIT_PAUSE);
+        // Every retry after a 15-minute cooldown waits it out, so the retry
+        // budget can't run out before the cooldown ends.
+        let total: Duration = (1..MAX_DOWNLOAD_RETRIES)
+            .map(|a| retry_delay(a, Some(&limited(900))))
+            .sum();
+        assert!(total >= Duration::from_secs(900 * (MAX_DOWNLOAD_RETRIES as u64 - 1)));
+    }
+
+    #[test]
+    fn rate_limited_message_matches_the_shared_constant() {
+        let err = WjDownloadError::RateLimited { retry_after: 1403 };
+        assert_eq!(err.to_string(), NEXUS_RATE_LIMITED_MSG);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_pause_stops_when_cancelled() {
+        let token = Arc::new(AtomicBool::new(false));
+        let mut dl = WjDownloader::new(None, None, false, std::env::temp_dir());
+        dl.set_cancel_token(Arc::clone(&token));
+        let cancel = Arc::clone(&token);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        assert!(!dl.sleep_unless_cancelled(Duration::from_secs(600)).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn gate_rate_limit_error_is_transient_without_misleading_status_codes() {
