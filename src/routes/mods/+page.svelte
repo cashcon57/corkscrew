@@ -3322,7 +3322,7 @@
               />
             {:else if filters.viewMode === "collection" && groupedMods}
               <div style="height: {collectionVisibleRange.paddingTop}px;" aria-hidden="true"></div>
-              {#each collectionFlatItems.slice(collectionVisibleRange.start, collectionVisibleRange.end) as item, sliceIdx (collectionVisibleRange.start + sliceIdx)}
+              {#each collectionFlatItems.slice(collectionVisibleRange.start, collectionVisibleRange.end) as item, sliceIdx (item.type === "mod" ? "m" + item.mod.id : item.type + ":" + item.groupName)}
                 {#if item.type === "group-header"}
                   <button class="group-header" onclick={() => toggleGroup(item.groupName)}>
                     <svg
@@ -3376,6 +3376,7 @@
                   {@const globalIndex = filteredModIndex.get(mod.id) ?? 0}
                   <div
                     class="table-row"
+                    class:row-menu-open={overflowMenuModId === mod.id}
                     class:row-optional={item.optional}
                     class:row-disabled={!mod.enabled}
                     class:row-selected={selectedModId === mod.id}
@@ -3407,12 +3408,12 @@
                       {#if confirmUninstall === mod.id}
                         <div class="confirm-actions"><button class="btn btn-danger btn-sm" onclick={() => handleUninstall(mod.id)}>Yes</button><button class="btn btn-ghost btn-sm" onclick={() => (confirmUninstall = null)}>No</button></div>
                       {:else}
-                        <div class="mod-action-group">
+                        <div class="mod-action-group" class:menu-open={overflowMenuModId === mod.id}>
                           <button class="mod-uninstall-btn" onclick={(e) => { e.stopPropagation(); confirmUninstall = mod.id; }} title="Uninstall mod"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg></button>
                           <div class="mod-overflow-wrap">
                             <button class="mod-overflow-btn" onclick={(e) => { e.stopPropagation(); overflowMenuModId = overflowMenuModId === mod.id ? null : mod.id; }} title="More actions"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2" /><circle cx="12" cy="12" r="2" /><circle cx="12" cy="19" r="2" /></svg></button>
                             {#if overflowMenuModId === mod.id}
-                              <div class="mod-overflow-menu">
+                              <div class="mod-overflow-menu" role="menu" onclick={(e) => e.stopPropagation()}>
                                 <button class="overflow-item" onclick={(e) => { e.stopPropagation(); overflowMenuModId = null; handleInstallOverMod(mod); }}>
                                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                     <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
@@ -3486,6 +3487,7 @@
                 {@const mod = item.mod}
                 <div
                   class="table-row row-disabled"
+                  class:row-menu-open={overflowMenuModId === mod.id}
                   class:row-selected={selectedModId === mod.id}
                   class:row-checked={selectedModIds.has(mod.id)}
                   class:row-has-conflict={conflictModIds.has(mod.id)}
@@ -3506,7 +3508,7 @@
                     {#if confirmUninstall === mod.id}
                       <div class="confirm-actions"><button class="btn btn-danger btn-sm" onclick={() => handleUninstall(mod.id)}>Yes</button><button class="btn btn-ghost btn-sm" onclick={() => (confirmUninstall = null)}>No</button></div>
                     {:else}
-                      <div class="mod-action-group">
+                      <div class="mod-action-group" class:menu-open={overflowMenuModId === mod.id}>
                         <button class="mod-uninstall-btn" onclick={(e) => { e.stopPropagation(); confirmUninstall = mod.id; }} title="Uninstall mod"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg></button>
                       </div>
                     {/if}
@@ -3517,6 +3519,7 @@
               {@const i = visibleRange.start + sliceIdx}
               <div
                 class="table-row"
+                class:row-menu-open={overflowMenuModId === mod.id}
                 class:row-disabled={!mod.enabled}
                 class:row-selected={selectedModId === mod.id}
                 class:row-checked={selectedModIds.has(mod.id)}
@@ -3666,7 +3669,7 @@
                       <button class="btn btn-ghost btn-sm" onclick={() => (confirmUninstall = null)}>No</button>
                     </div>
                   {:else}
-                    <div class="mod-action-group">
+                    <div class="mod-action-group" class:menu-open={overflowMenuModId === mod.id}>
                       <button
                         class="mod-uninstall-btn"
                         onclick={(e) => { e.stopPropagation(); confirmUninstall = mod.id; }}
@@ -3690,7 +3693,7 @@
                           </svg>
                         </button>
                         {#if overflowMenuModId === mod.id}
-                          <div class="mod-overflow-menu">
+                          <div class="mod-overflow-menu" role="menu" onclick={(e) => e.stopPropagation()}>
                             <button class="overflow-item" onclick={(e) => { e.stopPropagation(); overflowMenuModId = null; handleInstallOverMod(mod); }}>
                               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
@@ -5170,7 +5173,7 @@
     position: absolute;
     right: 0;
     top: 100%;
-    margin-top: 4px;
+    margin-top: 0;
     min-width: 180px;
     background: var(--bg-elevated);
     border: 1px solid var(--separator-opaque);
@@ -6325,13 +6328,27 @@
 
   .table-row .mod-action-group {
     opacity: 0;
+    pointer-events: none;
     transition: opacity 0.15s var(--ease);
   }
 
   .table-row:hover .mod-action-group,
   .table-row.row-focused .mod-action-group,
-  .table-row.row-selected .mod-action-group {
+  .table-row.row-selected .mod-action-group,
+  .table-row .mod-action-group.menu-open {
     opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* While a row's overflow menu is open, lift the whole row above the rows
+     below it. The menu overhangs those rows, and .table-row:hover applies a
+     transform (which creates a stacking context) — without a stable z-index on
+     the open row, the menu's z-index gets trapped in whichever row is hovered
+     and flip-flops behind the row below as the cursor moves. That was the
+     flicker. A fixed z-index on the open row keeps the menu reliably on top. */
+  .table-row.row-menu-open {
+    position: relative;
+    z-index: 100;
   }
 
   /* ============================
