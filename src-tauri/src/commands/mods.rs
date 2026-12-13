@@ -90,6 +90,15 @@ pub(crate) fn resolve_effective_deploy_dir(
     (data_dir.to_path_buf(), None)
 }
 
+/// Returns true if `path` points at an existing regular file. Used by the
+/// Reinstall flow to decide whether a mod's cached download archive is still
+/// present before offering to reinstall from it (otherwise it falls back to a
+/// file picker).
+#[tauri::command]
+pub fn file_exists(path: String) -> bool {
+    std::path::Path::new(&path).is_file()
+}
+
 #[tauri::command]
 pub async fn get_bottles() -> Result<Vec<Bottle>, String> {
     tokio::task::spawn_blocking(move || Ok(bottles::detect_bottles()))

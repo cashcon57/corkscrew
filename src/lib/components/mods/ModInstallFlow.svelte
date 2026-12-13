@@ -84,6 +84,28 @@
     await doInstallMod(filePath as string);
   }
 
+  // Reinstall an existing mod in place, replacing it with either its cached
+  // download archive (cachedPath given) or a user-picked archive (cachedPath
+  // omitted -> file picker). Unlike a fresh install this never prompts for a
+  // modlist name, since the mod already belongs to one.
+  export async function handleReinstall(replaceModId: number, cachedPath?: string) {
+    const installStatus = get(collectionInstallStatus);
+    if (installStatus?.active) {
+      showError('Cannot modify mods while a collection is being installed');
+      return;
+    }
+    let filePath = cachedPath;
+    if (!filePath) {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "Mod Archives", extensions: ["zip", "7z", "rar"] }],
+      });
+      if (!picked) return;
+      filePath = picked as string;
+    }
+    await doInstallMod(filePath, replaceModId);
+  }
+
   async function confirmModlistName() {
     const name = modlistNameInput.trim();
     if (!name) return;
@@ -100,7 +122,7 @@
     }
   }
 
-  async function doInstallMod(filePath: string) {
+  async function doInstallMod(filePath: string, replaceModId?: number) {
     if ($gameLock && !$gameLockOverridden) {
       showError('Cannot install mods while the game is running. Close the game or click "Unlock Anyway".');
       return;
@@ -144,7 +166,9 @@
       const mod = await installMod(
         filePath,
         game.game_id,
-        (wineCtx(game)?.bottle_name ?? "")
+        (wineCtx(game)?.bottle_name ?? ""),
+        undefined, undefined, undefined, undefined, undefined, undefined,
+        replaceModId,
       );
       if (!mod || typeof mod !== 'object' || !('nexus_mod_id' in (mod as any))) {
         console.error('Unexpected install result:', mod);
