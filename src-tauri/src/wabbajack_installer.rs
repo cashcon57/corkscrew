@@ -91,6 +91,29 @@ fn classify_failure(msg: &str) -> FailureKind {
     }
 }
 
+/// End of the download phase: if every archive failed, the install is
+/// `Cancelled` when the user cancelled (cancelling makes every remaining
+/// archive fail) and otherwise fails with a breakdown. Partial results fall
+/// through to the existing cancellation check after progress is saved.
+fn check_download_phase(
+    cancelled: bool,
+    download_succeeded: usize,
+    total_archives: usize,
+    failures: &[String],
+) -> Result<(), WjInstallError> {
+    if download_succeeded == 0 && total_archives > 0 {
+        if cancelled {
+            return Err(WjInstallError::Cancelled);
+        }
+        return Err(WjInstallError::Download(format!(
+            "All {} archives failed to download. Breakdown: {}",
+            total_archives,
+            summarize_failures(failures),
+        )));
+    }
+    Ok(())
+}
+
 fn summarize_failures(failures: &[String]) -> String {
     if failures.is_empty() {
         return "no error details available".to_string();
@@ -1613,16 +1636,13 @@ pub async fn install_wabbajack_modlist(
         download_succeeded, extraction_count, download_failed, download_skipped, total_archives
     );
 
-    // If ALL downloads failed, fail the install early
-    if download_succeeded == 0 && total_archives > 0 {
-        let reason = format!(
-            "All {} archives failed to download. Breakdown: {}",
-            total_archives,
-            summarize_failures(&failure_list),
-        );
-        // The caller marks the row failed and emits InstallFailed.
-        return Err(WjInstallError::Download(reason));
-    }
+    // The caller marks the row failed/cancelled and emits the event.
+    check_download_phase(
+        is_cancelled(&cancel_token),
+        download_succeeded,
+        total_archives,
+        &failure_list,
+    )?;
 
     // If a significant portion failed, add a prominent warning with categorized breakdown
     if download_failed > 0 {
@@ -2505,6 +2525,22 @@ mod tests {
         let event2 = WjInstallProgressEvent::InstallCancelled;
         let json2 = serde_json::to_string(&event2).unwrap();
         assert!(json2.contains("\"type\":\"InstallCancelled\""));
+    }
+
+    #[test]
+    fn cancelled_download_phase_is_cancelled_not_failed() {
+        let failures = vec!["a: Download cancelled".to_string(); 3];
+        assert!(matches!(
+            check_download_phase(true, 0, 3, &failures),
+            Err(WjInstallError::Cancelled)
+        ));
+        assert!(matches!(
+            check_download_phase(false, 0, 3, &failures),
+            Err(WjInstallError::Download(_))
+        ));
+        assert!(check_download_phase(false, 1, 3, &failures).is_ok());
+        // Partial results are left to the later cancellation check.
+        assert!(check_download_phase(true, 1, 3, &[]).is_ok());
     }
 
     #[test]

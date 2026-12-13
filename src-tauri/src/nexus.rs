@@ -351,7 +351,7 @@ const MIN_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 /// Longest a request will queue at the gate (or sleep before a 429 retry).
 /// Beyond this it fails fast with `RateLimited` instead of piling up.
-const MAX_GATE_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const MAX_GATE_WAIT: Duration = Duration::from_secs(60);
 /// Most requests allowed to sleep at the gate at once. Further callers fail
 /// fast, so a runaway caller can't build an unbounded queue of waiters.
 const MAX_GATE_WAITERS: usize = 64;
