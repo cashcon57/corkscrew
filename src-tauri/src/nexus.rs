@@ -328,10 +328,20 @@ fn backoff_for_429(retry_after: Option<&str>, base_wait_secs: u64) -> Duration {
     Duration::from_secs(server.max(base_wait_secs)).min(MAX_COOLDOWN)
 }
 
-/// Send a NexusMods request that doesn't go through a `NexusClient` (the v2
-/// GraphQL helpers) through the shared rate-limit gate.
+/// Send a NexusMods API request that doesn't go through a `NexusClient`
+/// (GraphQL helpers, Wabbajack download links, collection bundle links)
+/// through the shared rate-limit gate.
 pub(crate) async fn send_gated(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
     SHARED_RATE_LIMIT.send(request).await
+}
+
+/// Whether `url` is a NexusMods API endpoint (and so must go through the
+/// gate), as opposed to a CDN or other download host.
+pub(crate) fn is_nexus_api_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.nexusmods.com")))
+        .unwrap_or(false)
 }
 
 /// Minimum spacing between NexusMods API requests, app-wide.
@@ -2523,6 +2533,17 @@ mod tests {
         let err = gate.send(reqwest::Client::new().post(&url)).await.unwrap_err();
         assert!(matches!(err, NexusError::RateLimited { .. }));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn nexus_api_url_detection() {
+        assert!(is_nexus_api_url("https://api.nexusmods.com/v1/games/x/mods/1/files/2/download_link.json"));
+        assert!(is_nexus_api_url("https://API.nexusmods.com/v2/graphql"));
+        assert!(!is_nexus_api_url("https://supporter-files.nexus-cdn.com/1704/12/file.7z"));
+        assert!(!is_nexus_api_url("https://cf-files.nexusmods.com/cdn/x.7z"));
+        assert!(!is_nexus_api_url("https://api.nexusmods.com.evil.example/v1"));
+        assert!(!is_nexus_api_url("https://evil.example/?u=https://api.nexusmods.com"));
+        assert!(!is_nexus_api_url("/v1/collections/x/revisions/1/download_link"));
     }
 
     #[test]

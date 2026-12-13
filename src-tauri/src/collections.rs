@@ -32,6 +32,13 @@ pub enum CollectionsError {
     NotFound(String),
 }
 
+fn nexus_to_collections_error(e: crate::nexus::NexusError) -> CollectionsError {
+    match e {
+        crate::nexus::NexusError::Http(e) => CollectionsError::Http(e),
+        other => CollectionsError::GraphQL(other.to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Diff types
 // ---------------------------------------------------------------------------
@@ -513,10 +520,7 @@ async fn graphql_query_once<T: serde::de::DeserializeOwned>(
 
     let response = crate::nexus::send_gated(request.json(&body))
         .await
-        .map_err(|e| match e {
-            crate::nexus::NexusError::Http(e) => CollectionsError::Http(e),
-            other => CollectionsError::GraphQL(other.to_string()),
-        })?;
+        .map_err(nexus_to_collections_error)?;
     let status = response.status();
 
     if !status.is_success() {
@@ -1322,7 +1326,15 @@ pub async fn fetch_collection_bundle(
         }
     }
 
-    let response = request.send().await?;
+    // Relative paths resolve to the Nexus API and share its rate limit;
+    // absolute CDN URLs are plain file downloads and aren't gated.
+    let response = if crate::nexus::is_nexus_api_url(&download_url) {
+        crate::nexus::send_gated(request)
+            .await
+            .map_err(nexus_to_collections_error)?
+    } else {
+        request.send().await?
+    };
     if !response.status().is_success() {
         return Err(CollectionsError::GraphQL(format!(
             "Bundle download failed: HTTP {}",

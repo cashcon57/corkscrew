@@ -56,6 +56,20 @@ pub enum WjDownloadError {
     Stalled { secs: u64 },
 }
 
+/// Map a shared Nexus gate error. A rate-limit rejection gets a message with
+/// no other numbers in it: the installer classifies failures by substring,
+/// and quota counts like "1404" in `NexusError::RateLimited`'s text would
+/// otherwise be read as a 404/403/500.
+fn nexus_gate_error(e: crate::nexus::NexusError) -> WjDownloadError {
+    match e {
+        crate::nexus::NexusError::Http(e) => WjDownloadError::Http(e),
+        crate::nexus::NexusError::RateLimited { .. } => WjDownloadError::Other(
+            "Nexus API 429: rate limited, waiting before more requests".into(),
+        ),
+        other => WjDownloadError::Other(other.to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Progress events
 // ---------------------------------------------------------------------------
@@ -192,23 +206,21 @@ impl WjDownloader {
         );
 
         // Use API key if available, otherwise OAuth Bearer token
-        let resp = if let Some(api_key) = self.nexus_api_key.as_deref() {
-            self.http_client
-                .get(&url)
-                .header("apikey", api_key)
-                .send()
-                .await?
+        let request = if let Some(api_key) = self.nexus_api_key.as_deref() {
+            self.http_client.get(&url).header("apikey", api_key)
         } else if let Some(token) = self.nexus_oauth_token.as_deref() {
             self.http_client
                 .get(&url)
                 .header("Authorization", format!("Bearer {}", token))
-                .send()
-                .await?
         } else {
             return Err(WjDownloadError::Other(
                 "NexusMods authentication required for downloads. Sign in via Settings.".into(),
             ));
         };
+        // Share the app-wide Nexus rate-limit gate and 429 cooldown.
+        let resp = crate::nexus::send_gated(request)
+            .await
+            .map_err(nexus_gate_error)?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -1813,6 +1825,21 @@ fn remap_cdn_url(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn gate_rate_limit_error_message_has_no_misleading_status_codes() {
+        let msg = nexus_gate_error(crate::nexus::NexusError::RateLimited {
+            retry_after: 404,
+            hourly_remaining: 1403,
+            daily_remaining: 1500,
+        })
+        .to_string();
+        assert!(msg.contains("429") && msg.to_ascii_lowercase().contains("rate limit"));
+        for code in ["404", "401", "403", "500", "502", "503", "504"] {
+            assert!(!msg.contains(code), "{msg}");
+        }
+    }
+
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
