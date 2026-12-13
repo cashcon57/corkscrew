@@ -396,6 +396,8 @@ struct WaiterGuard<'a> {
     slot: Instant,
     /// `shift_total` at reservation time.
     shift: Duration,
+    /// When the slot was reserved; total wait is capped at `MAX_GATE_WAIT`.
+    reserved_at: Instant,
     used: bool,
 }
 
@@ -427,6 +429,9 @@ impl Drop for WaiterGuard<'_> {
 enum Wake {
     /// Its slot was pushed back by a cooldown; sleep until this instant.
     Sleep(Instant),
+    /// A cooldown pushed its slot past `MAX_GATE_WAIT` from when it queued;
+    /// give the slot back and fail with `RateLimited` (slot is this far off).
+    Reject(Duration),
     /// Send now.
     Go,
     /// A cooldown is running that its slot wasn't shifted past (shouldn't
@@ -507,7 +512,9 @@ impl RateLimitState {
     fn on_wake(&self, waiter: &WaiterGuard<'_>, now: Instant) -> Wake {
         let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let slot = waiter.current_slot(&gate);
-        if slot > now {
+        if slot.saturating_duration_since(waiter.reserved_at) > MAX_GATE_WAIT {
+            Wake::Reject(slot.saturating_duration_since(now))
+        } else if slot > now {
             Wake::Sleep(slot)
         } else if gate.cooldown_until.is_some_and(|until| until > now) {
             Wake::Requeue
@@ -579,6 +586,7 @@ impl RateLimitState {
                 state: self,
                 slot,
                 shift,
+                reserved_at: now,
                 used: false,
             };
             let mut target = slot;
@@ -592,6 +600,8 @@ impl RateLimitState {
                         return Ok(());
                     }
                     Wake::Requeue => continue 'requeue,
+                    // Dropping the guard gives the slot back.
+                    Wake::Reject(wait) => return Err(self.rejected(wait)),
                 }
             }
         }
@@ -2059,7 +2069,13 @@ mod tests {
             let (admission, shift) = gate.reserve_with_shift(now);
             let slot = first + i * MIN_REQUEST_INTERVAL;
             assert_eq!(admission, Admission::Go(slot));
-            guards.push(WaiterGuard { state: &gate, slot, shift, used: false });
+            guards.push(WaiterGuard {
+                state: &gate,
+                slot,
+                shift,
+                reserved_at: now,
+                used: false,
+            });
         }
 
         // A 429 at now+1s asks for 30s: the first waiter's slot (now+2s)
@@ -2101,6 +2117,7 @@ mod tests {
             state: &gate,
             slot: now + Duration::from_secs(2),
             shift,
+            reserved_at: now,
             used: false,
         };
         gate.note_rate_limited(now, Duration::from_secs(30));
@@ -2109,6 +2126,104 @@ mod tests {
         assert!(state.pending.is_empty());
         assert_eq!(state.waiters, 0);
         assert_eq!(state.next_slot, Some(now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn long_429_while_queued_rejects_waiters_instead_of_parking_them() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(2));
+        let mut guards = Vec::new();
+        for i in 0..3 {
+            let (admission, shift) = gate.reserve_with_shift(now);
+            let slot = now + Duration::from_secs(2) + i * MIN_REQUEST_INTERVAL;
+            assert_eq!(admission, Admission::Go(slot));
+            guards.push(WaiterGuard {
+                state: &gate,
+                slot,
+                shift,
+                reserved_at: now,
+                used: false,
+            });
+        }
+
+        // A 15-minute Retry-After arrives while all three sleep.
+        let t429 = now + Duration::from_secs(1);
+        gate.note_rate_limited(t429, MAX_COOLDOWN);
+        let until = t429 + MAX_COOLDOWN;
+
+        // Each one is rejected when it wakes at its original slot, not
+        // parked until the cooldown ends.
+        for (i, guard) in guards.iter().enumerate() {
+            let shifted = until + i as u32 * MIN_REQUEST_INTERVAL;
+            assert_eq!(
+                gate.on_wake(guard, guard.slot),
+                Wake::Reject(shifted.duration_since(guard.slot))
+            );
+        }
+
+        // Rejected waiters give back their slots and waiter places, and the
+        // queue end rolls back to the cooldown end, so nobody behind them
+        // inherits the dead slots.
+        drop(guards);
+        {
+            let state = gate.gate.lock().unwrap();
+            assert!(state.pending.is_empty());
+            assert!(state.free_slots.is_empty());
+            assert_eq!(state.waiters, 0);
+            assert_eq!(state.next_slot, Some(until));
+        }
+        // After the cooldown the gate serves requests straight away.
+        assert_eq!(gate.reserve(until), Admission::Go(until));
+    }
+
+    #[test]
+    fn cumulative_shifts_past_cap_reject_even_if_each_was_short() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(10));
+        let (admission, shift) = gate.reserve_with_shift(now);
+        assert_eq!(admission, Admission::Go(now + Duration::from_secs(10)));
+        let guard = WaiterGuard {
+            state: &gate,
+            slot: now + Duration::from_secs(10),
+            shift,
+            reserved_at: now,
+            used: false,
+        };
+        // 40s, then 45s later another 40s: each under the cap, together over it.
+        gate.note_rate_limited(now + Duration::from_secs(5), Duration::from_secs(40));
+        assert_eq!(
+            gate.on_wake(&guard, now + Duration::from_secs(10)),
+            Wake::Sleep(now + Duration::from_secs(45))
+        );
+        gate.note_rate_limited(now + Duration::from_secs(45), Duration::from_secs(40));
+        assert!(matches!(
+            gate.on_wake(&guard, now + Duration::from_secs(45)),
+            Wake::Reject(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn queued_throttle_fails_fast_when_long_429_arrives() {
+        let gate = Arc::new(RateLimitState::new());
+        gate.note_rate_limited(Instant::now(), Duration::from_millis(100));
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { gate.throttle().await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gate.note_rate_limited(Instant::now(), MAX_COOLDOWN);
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter must not be parked for the cooldown")
+            .unwrap();
+        assert!(matches!(result, Err(NexusError::RateLimited { .. })));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let state = gate.gate.lock().unwrap();
+        assert_eq!(state.waiters, 0);
+        assert!(state.pending.is_empty());
     }
 
     #[tokio::test]
