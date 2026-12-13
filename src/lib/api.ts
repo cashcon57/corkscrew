@@ -265,6 +265,10 @@ export async function getModDetail(modId: number): Promise<InstalledMod> {
   return mod;
 }
 
+export async function fileExists(path: string): Promise<boolean> {
+  return invoke("file_exists", { path });
+}
+
 export async function installMod(
   archivePath: string,
   gameId: string,

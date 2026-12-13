@@ -12,6 +12,7 @@
     getInstalledModsSummary,
     getModDetail,
     installMod,
+    fileExists,
     uninstallMod,
     toggleMod,
     batchToggleMods,
@@ -2171,10 +2172,33 @@
     }
   }
 
+  // Reinstall: prefer the mod's cached download archive when it still exists,
+  // otherwise fall back to a file picker. Either way it replaces the mod in
+  // place (keeping its row, load order, and collection).
   async function handleInstallOverMod(mod: InstalledMod) {
-    // Re-install: open file picker and install over the same mod
-    showSuccess(`Select a new archive to reinstall "${mod.name}"`);
-    await gatedInstallFlow();
+    const cached = mod.archive_name;
+    if (cached && await fileExists(cached)) {
+      await gatedReinstall(mod, cached);
+    } else {
+      showSuccess(`No cached archive found for "${mod.name}" — choose one to reinstall`);
+      await gatedReinstall(mod);
+    }
+  }
+
+  // Explicit "Reinstall from file…": always open the picker, replacing the mod.
+  async function handleReinstallFromFile(mod: InstalledMod) {
+    await gatedReinstall(mod);
+  }
+
+  // Run the pre-install gates, then reinstall `mod` in place from `cachedPath`
+  // (or a file picker when omitted).
+  async function gatedReinstall(mod: InstalledMod, cachedPath?: string) {
+    const game = pickedGame ?? $selectedGame;
+    if (!game) return;
+    const run = () => { if (installFlowRef) void installFlowRef.handleReinstall(mod.id, cachedPath); };
+    const proceed = await runInstallGates(game, run);
+    if (!proceed) return;
+    if (installFlowRef) await installFlowRef.handleReinstall(mod.id, cachedPath);
   }
 
   async function handleCheckSingleUpdate(mod: InstalledMod) {
@@ -3419,6 +3443,12 @@
                                   </svg>
                                   Reinstall
                                 </button>
+                                <button class="overflow-item" onclick={(e) => { e.stopPropagation(); overflowMenuModId = null; handleReinstallFromFile(mod); }}>
+                                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" />
+                                  </svg>
+                                  Reinstall from file…
+                                </button>
                                 {#if mod.nexus_mod_id}
                                   <button class="overflow-item" onclick={(e) => { e.stopPropagation(); overflowMenuModId = null; handleCheckSingleUpdate(mod); }}>
                                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -3696,6 +3726,12 @@
                                 <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
                               </svg>
                               Reinstall
+                            </button>
+                            <button class="overflow-item" onclick={(e) => { e.stopPropagation(); overflowMenuModId = null; handleReinstallFromFile(mod); }}>
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" />
+                              </svg>
+                              Reinstall from file…
                             </button>
                             {#if mod.nexus_mod_id}
                               <button class="overflow-item" onclick={(e) => { e.stopPropagation(); overflowMenuModId = null; handleCheckSingleUpdate(mod); }}>
