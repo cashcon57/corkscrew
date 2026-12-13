@@ -511,7 +511,12 @@ async fn graphql_query_once<T: serde::de::DeserializeOwned>(
         }
     }
 
-    let response = request.json(&body).send().await?;
+    let response = crate::nexus::send_gated(request.json(&body))
+        .await
+        .map_err(|e| match e {
+            crate::nexus::NexusError::Http(e) => CollectionsError::Http(e),
+            other => CollectionsError::GraphQL(other.to_string()),
+        })?;
     let status = response.status();
 
     if !status.is_success() {

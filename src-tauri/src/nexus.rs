@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -327,6 +328,12 @@ fn backoff_for_429(retry_after: Option<&str>, base_wait_secs: u64) -> Duration {
     Duration::from_secs(server.max(base_wait_secs)).min(MAX_COOLDOWN)
 }
 
+/// Send a NexusMods request that doesn't go through a `NexusClient` (the v2
+/// GraphQL helpers) through the shared rate-limit gate.
+pub(crate) async fn send_gated(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    SHARED_RATE_LIMIT.send(request).await
+}
+
 /// Minimum spacing between NexusMods API requests, app-wide.
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper bound on a 429 cooldown, whatever `Retry-After` says. Keeps a
@@ -353,6 +360,9 @@ struct GateState {
     cooldown_until: Option<Instant>,
     /// Requests currently sleeping at the gate.
     waiters: usize,
+    /// Future slots given back by cancelled waiters, handed out again
+    /// before extending the tail so a cancellation doesn't delay others.
+    free_slots: BTreeSet<Instant>,
 }
 
 /// Outcome of asking the gate for a send slot.
@@ -372,13 +382,41 @@ struct RateLimitState {
     gate: Mutex<GateState>,
 }
 
-/// Decrements the waiter count when a sleeping request wakes or is dropped.
-struct WaiterGuard<'a>(&'a RateLimitState);
+/// Held while a request sleeps until its slot. Dropping it decrements the
+/// waiter count and, if the request was cancelled before its slot came up,
+/// gives the slot back.
+struct WaiterGuard<'a> {
+    state: &'a RateLimitState,
+    slot: Instant,
+    used: bool,
+}
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = self.state.gate.lock().unwrap_or_else(|e| e.into_inner());
         gate.waiters = gate.waiters.saturating_sub(1);
+        if !self.used {
+            release_slot(&mut gate, self.slot);
+        }
+    }
+}
+
+/// Return an unused slot: roll the tail back if it was the last one handed
+/// out (along with any free slots now at the tail), otherwise remember it
+/// as a hole for the next caller.
+fn release_slot(gate: &mut GateState, slot: Instant) {
+    if gate.next_slot == Some(slot + MIN_REQUEST_INTERVAL) {
+        let mut tail = slot;
+        while let Some(&last) = gate.free_slots.last() {
+            if last + MIN_REQUEST_INTERVAL != tail {
+                break;
+            }
+            gate.free_slots.remove(&last);
+            tail = last;
+        }
+        gate.next_slot = Some(tail);
+    } else {
+        gate.free_slots.insert(slot);
     }
 }
 
@@ -396,18 +434,21 @@ impl RateLimitState {
     /// instead of all firing when a shared wait ends.
     fn reserve(&self, now: Instant) -> Admission {
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let mut slot = now;
-        if let Some(next) = gate.next_slot {
-            slot = slot.max(next);
-        }
-        if let Some(until) = gate.cooldown_until {
-            slot = slot.max(until);
-        }
+        let earliest = gate.cooldown_until.map_or(now, |until| until.max(now));
+        // Free slots before `earliest` can't be used any more.
+        gate.free_slots = gate.free_slots.split_off(&earliest);
+        let hole = gate.free_slots.first().copied();
+        let slot = hole.unwrap_or_else(|| gate.next_slot.map_or(earliest, |n| n.max(earliest)));
         let wait = slot.saturating_duration_since(now);
         if wait > MAX_GATE_WAIT || (!wait.is_zero() && gate.waiters >= MAX_GATE_WAITERS) {
             return Admission::Reject(wait);
         }
-        gate.next_slot = Some(slot + MIN_REQUEST_INTERVAL);
+        match hole {
+            Some(h) => {
+                gate.free_slots.remove(&h);
+            }
+            None => gate.next_slot = Some(slot + MIN_REQUEST_INTERVAL),
+        }
         if !wait.is_zero() {
             gate.waiters += 1;
         }
@@ -457,8 +498,13 @@ impl RateLimitState {
                 return Ok(());
             }
             {
-                let _waiter = WaiterGuard(self);
+                let mut waiter = WaiterGuard {
+                    state: self,
+                    slot,
+                    used: false,
+                };
                 tokio::time::sleep_until(tokio::time::Instant::from_std(slot)).await;
+                waiter.used = true;
             }
             // A 429 seen by another request while we slept starts a new
             // cooldown; queue again behind it rather than sending now.
@@ -466,6 +512,24 @@ impl RateLimitState {
                 return Ok(());
             }
         }
+    }
+
+    /// Send `request` through the gate: wait for a slot, record the rate-limit
+    /// headers, and start the shared cooldown on a 429. The response is
+    /// returned as-is; callers handle its status.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.throttle().await?;
+        let response = request.send().await?;
+        self.update_from_response(&response);
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait = self.on_429(&response, 5);
+            log::warn!(
+                "NexusMods 429 on {}; pausing all API calls for {}s",
+                response.url().path(),
+                wait.as_secs()
+            );
+        }
+        Ok(response)
     }
 
     /// Handle a 429: work out the backoff (the larger of `Retry-After` and
@@ -1395,12 +1459,7 @@ pub async fn graphql_introspect(api_key: &str) -> Result<String> {
         "query": "{ __schema { queryType { name } types { name kind fields { name type { name kind ofType { name kind } } args { name type { name kind } } } } } }"
     });
 
-    let response = client
-        .post(GRAPHQL_ENDPOINT)
-        .json(&body)
-        .send()
-        .await
-        .map_err(NexusError::Http)?;
+    let response = send_gated(client.post(GRAPHQL_ENDPOINT).json(&body)).await?;
 
     let text = response.text().await.map_err(NexusError::Http)?;
     Ok(text)
@@ -1604,12 +1663,7 @@ async fn graphql_search_mods_with_headers(
         "variables": variables,
     });
 
-    let response = client
-        .post(GRAPHQL_ENDPOINT)
-        .json(&body)
-        .send()
-        .await
-        .map_err(NexusError::Http)?;
+    let response = send_gated(client.post(GRAPHQL_ENDPOINT).json(&body)).await?;
 
     let status = response.status();
     let json: serde_json::Value = response.json().await.map_err(NexusError::Http)?;
@@ -1898,12 +1952,132 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_waiter_releases_its_waiter_count() {
+    async fn cancelled_waiter_releases_its_waiter_count_and_slot() {
         let gate = RateLimitState::new();
         gate.note_rate_limited(Instant::now(), Duration::from_secs(30));
         let res = tokio::time::timeout(Duration::from_millis(20), gate.throttle()).await;
         assert!(res.is_err());
-        assert_eq!(gate.gate.lock().unwrap().waiters, 0);
+        let state = gate.gate.lock().unwrap();
+        assert_eq!(state.waiters, 0);
+        // The cancelled request's slot was the tail, so it was rolled back.
+        assert_eq!(state.next_slot, state.cooldown_until);
+        assert!(state.free_slots.is_empty());
+    }
+
+    #[test]
+    fn released_tail_slot_rolls_back_next_slot() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(10));
+        let start = now + Duration::from_secs(10);
+        let slots: Vec<Instant> = (0..3)
+            .map(|_| match gate.reserve(now) {
+                Admission::Go(slot) => slot,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        {
+            let mut state = gate.gate.lock().unwrap();
+            release_slot(&mut state, slots[2]);
+            assert_eq!(state.next_slot, Some(slots[2]));
+            assert!(state.free_slots.is_empty());
+        }
+        assert_eq!(gate.reserve(now), Admission::Go(start + 2 * MIN_REQUEST_INTERVAL));
+    }
+
+    #[test]
+    fn released_middle_slot_is_reused_before_the_tail() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(10));
+        let start = now + Duration::from_secs(10);
+        for i in 0..3 {
+            assert_eq!(gate.reserve(now), Admission::Go(start + i * MIN_REQUEST_INTERVAL));
+        }
+        release_slot(&mut gate.gate.lock().unwrap(), start + MIN_REQUEST_INTERVAL);
+        // The hole is handed out first, then the tail continues unchanged.
+        assert_eq!(gate.reserve(now), Admission::Go(start + MIN_REQUEST_INTERVAL));
+        assert_eq!(gate.reserve(now), Admission::Go(start + 3 * MIN_REQUEST_INTERVAL));
+    }
+
+    #[test]
+    fn releasing_middle_then_tail_collapses_both() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(10));
+        let start = now + Duration::from_secs(10);
+        for _ in 0..3 {
+            gate.reserve(now);
+        }
+        let mut state = gate.gate.lock().unwrap();
+        release_slot(&mut state, start + MIN_REQUEST_INTERVAL);
+        release_slot(&mut state, start + 2 * MIN_REQUEST_INTERVAL);
+        assert_eq!(state.next_slot, Some(start + MIN_REQUEST_INTERVAL));
+        assert!(state.free_slots.is_empty());
+    }
+
+    #[test]
+    fn stale_free_slots_are_dropped() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.gate.lock().unwrap().free_slots.insert(now);
+        gate.gate.lock().unwrap().next_slot = Some(now + Duration::from_secs(5));
+        let later = now + Duration::from_secs(2);
+        assert_eq!(gate.reserve(later), Admission::Go(now + Duration::from_secs(5)));
+        assert!(gate.gate.lock().unwrap().free_slots.is_empty());
+    }
+
+    /// Minimal one-shot HTTP server that answers every request with `reply`
+    /// and counts connections.
+    async fn canned_server(
+        reply: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v2/graphql"), hits)
+    }
+
+    #[tokio::test]
+    async fn gated_send_feeds_429_retry_after_into_shared_cooldown() {
+        let (url, hits) = canned_server(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let gate = RateLimitState::new();
+        let before = Instant::now();
+        let response = gate.send(reqwest::Client::new().post(&url)).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let until = gate.gate.lock().unwrap().cooldown_until.unwrap();
+        assert!(until >= before + Duration::from_secs(30));
+        // The next caller is held behind the cooldown.
+        match gate.reserve(Instant::now()) {
+            Admission::Go(slot) => assert!(slot >= until),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn gated_send_rejects_without_sending_during_long_cooldown() {
+        let (url, hits) =
+            canned_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+        let gate = RateLimitState::new();
+        gate.note_rate_limited(Instant::now(), Duration::from_secs(300));
+        let err = gate.send(reqwest::Client::new().post(&url)).await.unwrap_err();
+        assert!(matches!(err, NexusError::RateLimited { .. }));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
