@@ -932,6 +932,20 @@ pub async fn resume_collection_install(
     .await
 }
 
+/// Bundle-fetch failures that must stop the install instead of falling back
+/// to default FOMOD choices. A rate limit is temporary, so installing wrong
+/// variants now (when a retry later would get the real choices) is never
+/// worth it. Returns the error to report, or `None` to fall back.
+fn bundle_failure_stops_install(e: &collections::CollectionsError) -> Option<String> {
+    match e {
+        collections::CollectionsError::RateLimited { .. } => Some(format!(
+            "Collection install stopped before installing anything: {e}. \
+             Corkscrew needs the collection manifest for the right FOMOD choices."
+        )),
+        _ => None,
+    }
+}
+
 pub async fn install_collection(
     app: &AppHandle,
     db: &Arc<ModDatabase>,
@@ -1021,6 +1035,10 @@ pub async fn install_collection(
                 merge_bundle_into_manifest(manifest, &bundle)
             }
             Err(e) => {
+                if let Some(msg) = bundle_failure_stops_install(&e) {
+                    log::error!("{}", msg);
+                    return Err(msg);
+                }
                 log::error!(
                     "Failed to download collection bundle: {} — ALL FOMOD choices will use defaults (may install wrong DLL variants!)",
                     e
@@ -5280,6 +5298,16 @@ fn apply_collection_plugin_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limited_bundle_fetch_stops_install_instead_of_defaulting() {
+        let rate_limited = collections::CollectionsError::RateLimited { retry_after: 120 };
+        let msg = bundle_failure_stops_install(&rate_limited).expect("must stop the install");
+        assert!(msg.contains("rate limit"), "{msg}");
+        // Other failures keep the existing fall-back-to-defaults behavior.
+        let other = collections::CollectionsError::GraphQL("No downloadLink in response".into());
+        assert!(bundle_failure_stops_install(&other).is_none());
+    }
 
     #[test]
     fn test_parse_fomod_choices_valid() {

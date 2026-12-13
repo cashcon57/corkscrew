@@ -321,7 +321,7 @@ fn parse_nexus_mod(v: &serde_json::Value) -> Option<NexusModInfo> {
 /// Backoff after a 429: the larger of a numeric `Retry-After` (seconds) and
 /// `base_wait_secs`, capped at `MAX_COOLDOWN`. HTTP-date or unparseable
 /// values fall back to `base_wait_secs`.
-fn backoff_for_429(retry_after: Option<&str>, base_wait_secs: u64) -> Duration {
+pub(crate) fn backoff_for_429(retry_after: Option<&str>, base_wait_secs: u64) -> Duration {
     let server = retry_after
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);

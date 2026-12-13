@@ -2513,6 +2513,10 @@ mod tests {
         assert_eq!(classify_failure("HTTP 403 Forbidden"), FailureKind::Unauthorized);
         assert_eq!(classify_failure("premium required for this file"), FailureKind::Unauthorized);
         assert_eq!(classify_failure("HTTP 429 Too Many Requests"), FailureKind::RateLimited);
+        assert_eq!(
+            classify_failure(crate::wabbajack_downloader::NEXUS_RATE_LIMITED_MSG),
+            FailureKind::RateLimited
+        );
         assert_eq!(classify_failure("xxhash mismatch after download"), FailureKind::HashMismatch);
         assert_eq!(classify_failure("ENOSPC: no space left on device"), FailureKind::DiskFull);
         assert_eq!(classify_failure("HTTP 502 Bad Gateway"), FailureKind::ServerError);

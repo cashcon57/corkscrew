@@ -30,12 +30,32 @@ pub enum CollectionsError {
 
     #[error("Collection not found: {0}")]
     NotFound(String),
+
+    /// NexusMods answered 429, or the shared rate-limit gate refused to wait
+    /// that long. Not retried here: the gate already holds every client back.
+    #[error("NexusMods API rate limit reached; try again in about {retry_after}s")]
+    RateLimited { retry_after: u64 },
 }
 
 fn nexus_to_collections_error(e: crate::nexus::NexusError) -> CollectionsError {
     match e {
         crate::nexus::NexusError::Http(e) => CollectionsError::Http(e),
+        crate::nexus::NexusError::RateLimited { retry_after, .. } => {
+            CollectionsError::RateLimited { retry_after }
+        }
         other => CollectionsError::GraphQL(other.to_string()),
+    }
+}
+
+/// `RateLimited` for a 429 response (the gate has already started the shared
+/// cooldown from its `Retry-After`).
+fn rate_limited_from(response: &reqwest::Response) -> CollectionsError {
+    let header = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok());
+    CollectionsError::RateLimited {
+        retry_after: crate::nexus::backoff_for_429(header, 5).as_secs(),
     }
 }
 
@@ -523,6 +543,9 @@ async fn graphql_query_once<T: serde::de::DeserializeOwned>(
         .map_err(nexus_to_collections_error)?;
     let status = response.status();
 
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(rate_limited_from(&response));
+    }
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
         return Err(CollectionsError::GraphQL(format!(
@@ -1335,6 +1358,9 @@ pub async fn fetch_collection_bundle(
     } else {
         request.send().await?
     };
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(rate_limited_from(&response));
+    }
     if !response.status().is_success() {
         return Err(CollectionsError::GraphQL(format!(
             "Bundle download failed: HTTP {}",
@@ -1734,6 +1760,17 @@ fn classify_external_source(resource_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_rate_limit_maps_to_rate_limited_and_is_not_retried() {
+        let err = nexus_to_collections_error(crate::nexus::NexusError::RateLimited {
+            retry_after: 300,
+            hourly_remaining: 0,
+            daily_remaining: 10,
+        });
+        assert!(matches!(err, CollectionsError::RateLimited { retry_after: 300 }));
+        assert!(!is_transient_error(&err));
+    }
 
     /// Realistic collection.json for testing.
     fn sample_collection_json() -> &'static str {
