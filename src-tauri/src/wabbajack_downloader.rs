@@ -180,6 +180,33 @@ impl WjDownloader {
         self.cancel_token = Some(token);
     }
 
+    /// Wait before retry `attempt`. Rate-limit pauses are added to
+    /// `rate_limit_waited` and may not push it past `RATE_LIMIT_WAIT_BUDGET`;
+    /// if they would, no retry is made. Cancelling during the pause returns
+    /// `Cancelled` so the archive is recorded as cancelled, not failed.
+    async fn pause_before_retry(
+        &self,
+        attempt: u32,
+        last_err: Option<&WjDownloadError>,
+        rate_limit_waited: &mut Duration,
+    ) -> RetryPause {
+        let Some(delay) = plan_retry_pause(attempt, last_err, rate_limit_waited) else {
+            return RetryPause::BudgetExhausted;
+        };
+        log::warn!(
+            "Retry {}/{} after {}ms",
+            attempt,
+            MAX_DOWNLOAD_RETRIES,
+            delay.as_millis(),
+        );
+        // A rate-limit pause can be minutes long; stay cancellable.
+        if self.sleep_unless_cancelled(delay).await {
+            RetryPause::Retry
+        } else {
+            RetryPause::Cancelled
+        }
+    }
+
     /// Sleep for `delay`, waking every 500ms to check the cancel token.
     /// Returns `false` if cancelled.
     async fn sleep_unless_cancelled(&self, delay: Duration) -> bool {
@@ -613,6 +640,7 @@ impl WjDownloader {
 
         // Retry loop with exponential backoff for transient failures.
         let mut last_err = None;
+        let mut rate_limit_waited = Duration::ZERO;
         let result = 'retry: {
             for attempt in 0..MAX_DOWNLOAD_RETRIES {
                 if attempt > 0 {
@@ -624,17 +652,22 @@ impl WjDownloader {
                     {
                         break 'retry Err(last_err.unwrap_or(WjDownloadError::Cancelled));
                     }
-                    let delay = retry_delay(attempt, last_err.as_ref());
-                    log::warn!(
-                        "Retry {}/{} for '{}' after {}ms",
-                        attempt,
-                        MAX_DOWNLOAD_RETRIES,
-                        name,
-                        delay.as_millis(),
-                    );
-                    // A rate-limit pause can be minutes long; stay cancellable.
-                    if !self.sleep_unless_cancelled(delay).await {
-                        break 'retry Err(last_err.unwrap_or(WjDownloadError::Cancelled));
+                    match self
+                        .pause_before_retry(attempt, last_err.as_ref(), &mut rate_limit_waited)
+                        .await
+                    {
+                        RetryPause::Retry => {}
+                        RetryPause::Cancelled => break 'retry Err(WjDownloadError::Cancelled),
+                        RetryPause::BudgetExhausted => {
+                            log::warn!(
+                                "Giving up on '{}': still rate limited after {}s of waiting",
+                                name,
+                                rate_limit_waited.as_secs()
+                            );
+                            break 'retry Err(
+                                last_err.unwrap_or(WjDownloadError::Cancelled),
+                            );
+                        }
                     }
                 }
 
@@ -1484,6 +1517,38 @@ impl WjDownloader {
 /// Nexus gate's cooldown cap.
 const MAX_RATE_LIMIT_PAUSE: Duration = Duration::from_secs(15 * 60);
 
+/// Most time one archive spends in rate-limit pauses in total. Enough to
+/// wait out one maximum cooldown plus a few short ones; a second long
+/// cooldown fails the archive instead of stalling the install for hours.
+const RATE_LIMIT_WAIT_BUDGET: Duration = Duration::from_secs(20 * 60);
+
+/// Pause before retry `attempt`, or `None` if it is a rate-limit pause that
+/// would take `rate_limit_waited` past `RATE_LIMIT_WAIT_BUDGET`. Rate-limit
+/// pauses that are allowed are added to `rate_limit_waited`.
+fn plan_retry_pause(
+    attempt: u32,
+    last_err: Option<&WjDownloadError>,
+    rate_limit_waited: &mut Duration,
+) -> Option<Duration> {
+    let delay = retry_delay(attempt, last_err);
+    if matches!(last_err, Some(WjDownloadError::RateLimited { .. })) {
+        if rate_limit_waited.saturating_add(delay) > RATE_LIMIT_WAIT_BUDGET {
+            return None;
+        }
+        *rate_limit_waited += delay;
+    }
+    Some(delay)
+}
+
+/// Outcome of the pause before a retry.
+#[derive(Debug, PartialEq)]
+enum RetryPause {
+    Retry,
+    Cancelled,
+    /// Rate-limit pauses would exceed `RATE_LIMIT_WAIT_BUDGET`; stop retrying.
+    BudgetExhausted,
+}
+
 /// Pause before retry `attempt` (1-based). Exponential backoff, except after
 /// a rate limit: then wait at least until the shared cooldown ends, so the
 /// retries aren't spent on immediate gate rejections and the archive isn't
@@ -1918,6 +1983,66 @@ mod tests {
     fn rate_limited_message_matches_the_shared_constant() {
         let err = WjDownloadError::RateLimited { retry_after: 1403 };
         assert_eq!(err.to_string(), NEXUS_RATE_LIMITED_MSG);
+    }
+
+    /// Count how many retries `plan_retry_pause` allows while every attempt
+    /// keeps failing with `err`.
+    fn retries_allowed(err: &WjDownloadError, waited: &mut Duration) -> u32 {
+        let mut retries = 0;
+        for attempt in 1..MAX_DOWNLOAD_RETRIES {
+            if plan_retry_pause(attempt, Some(err), waited).is_none() {
+                break;
+            }
+            retries += 1;
+        }
+        retries
+    }
+
+    #[test]
+    fn repeated_long_cooldowns_stop_within_the_wait_budget() {
+        let limited = WjDownloadError::RateLimited { retry_after: 900 };
+        let mut waited = Duration::ZERO;
+        let retries = retries_allowed(&limited, &mut waited);
+        // One 15-minute cooldown is waited out; the second would exceed the
+        // budget, so no retry is scheduled for it.
+        assert_eq!(retries, 1);
+        assert_eq!(waited, MAX_RATE_LIMIT_PAUSE);
+        assert!(waited <= RATE_LIMIT_WAIT_BUDGET);
+    }
+
+    #[test]
+    fn short_cooldowns_share_the_same_budget() {
+        let limited = WjDownloadError::RateLimited { retry_after: 299 };
+        let mut waited = Duration::ZERO;
+        assert_eq!(retries_allowed(&limited, &mut waited), 4); // 4 x 300s = 20 min
+        assert_eq!(waited, RATE_LIMIT_WAIT_BUDGET);
+        // Non-rate-limit retries don't count against the budget.
+        let other = WjDownloadError::Other("connection reset".into());
+        assert_eq!(
+            plan_retry_pause(1, Some(&other), &mut waited),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(waited, RATE_LIMIT_WAIT_BUDGET);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_rate_limit_pause_reports_cancelled() {
+        let token = Arc::new(AtomicBool::new(false));
+        let mut dl = WjDownloader::new(None, None, false, std::env::temp_dir());
+        dl.set_cancel_token(Arc::clone(&token));
+        let cancel = Arc::clone(&token);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let limited = WjDownloadError::RateLimited { retry_after: 600 };
+        let mut waited = Duration::ZERO;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            dl.pause_before_retry(1, Some(&limited), &mut waited).await,
+            RetryPause::Cancelled
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
