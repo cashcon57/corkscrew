@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -317,11 +317,69 @@ fn parse_nexus_mod(v: &serde_json::Value) -> Option<NexusModInfo> {
 // Rate limit tracking
 // ---------------------------------------------------------------------------
 
-/// Tracks NexusMods API rate limit state from response headers.
+/// Backoff after a 429: the larger of a numeric `Retry-After` (seconds) and
+/// `base_wait_secs`, capped at `MAX_COOLDOWN`. HTTP-date or unparseable
+/// values fall back to `base_wait_secs`.
+fn backoff_for_429(retry_after: Option<&str>, base_wait_secs: u64) -> Duration {
+    let server = retry_after
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_secs(server.max(base_wait_secs)).min(MAX_COOLDOWN)
+}
+
+/// Minimum spacing between NexusMods API requests, app-wide.
+const MIN_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+/// Upper bound on a 429 cooldown, whatever `Retry-After` says. Keeps a
+/// hostile or garbled header from overflowing `Instant` or parking the app.
+const MAX_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// Longest a request will queue at the gate (or sleep before a 429 retry).
+/// Beyond this it fails fast with `RateLimited` instead of piling up.
+const MAX_GATE_WAIT: Duration = Duration::from_secs(60);
+/// Most requests allowed to sleep at the gate at once. Further callers fail
+/// fast, so a runaway caller can't build an unbounded queue of waiters.
+const MAX_GATE_WAITERS: usize = 64;
+
+/// The one rate-limit gate shared by every `NexusClient` in the process.
+/// Commands build a fresh client per call, so per-client state would never
+/// see another command's requests or 429s (issue #243).
+static SHARED_RATE_LIMIT: LazyLock<Arc<RateLimitState>> =
+    LazyLock::new(|| Arc::new(RateLimitState::new()));
+
+#[derive(Default)]
+struct GateState {
+    /// Earliest instant the next request may be sent.
+    next_slot: Option<Instant>,
+    /// Set by a 429: nobody sends before this instant.
+    cooldown_until: Option<Instant>,
+    /// Requests currently sleeping at the gate.
+    waiters: usize,
+}
+
+/// Outcome of asking the gate for a send slot.
+#[derive(Debug, PartialEq)]
+enum Admission {
+    /// Send at this instant (may be now).
+    Go(Instant),
+    /// Rejected; the gate is blocked for at least this long.
+    Reject(Duration),
+}
+
+/// Tracks NexusMods API rate limit state from response headers and gates
+/// requests: 1 request/second spacing plus a shared cooldown after a 429.
 struct RateLimitState {
     hourly_remaining: AtomicI64,
     daily_remaining: AtomicI64,
-    last_request: Mutex<Option<Instant>>,
+    gate: Mutex<GateState>,
+}
+
+/// Decrements the waiter count when a sleeping request wakes or is dropped.
+struct WaiterGuard<'a>(&'a RateLimitState);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.waiters = gate.waiters.saturating_sub(1);
+    }
 }
 
 impl RateLimitState {
@@ -329,34 +387,98 @@ impl RateLimitState {
         Self {
             hourly_remaining: AtomicI64::new(-1), // -1 = unknown
             daily_remaining: AtomicI64::new(-1),
-            last_request: Mutex::new(None),
+            gate: Mutex::new(GateState::default()),
         }
     }
 
-    /// Record the time of a request and enforce minimum spacing (1 second).
-    async fn throttle(&self) {
-        let wait = {
-            let last = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = *last {
-                let elapsed = prev.elapsed();
-                let min_interval = std::time::Duration::from_secs(1);
-                if elapsed < min_interval {
-                    Some(min_interval - elapsed)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some(duration) = wait {
-            tokio::time::sleep(duration).await;
+    /// Reserve the next send slot at or after `now`. Slots are handed out one
+    /// `MIN_REQUEST_INTERVAL` apart, so concurrent callers are serialized
+    /// instead of all firing when a shared wait ends.
+    fn reserve(&self, now: Instant) -> Admission {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = now;
+        if let Some(next) = gate.next_slot {
+            slot = slot.max(next);
         }
+        if let Some(until) = gate.cooldown_until {
+            slot = slot.max(until);
+        }
+        let wait = slot.saturating_duration_since(now);
+        if wait > MAX_GATE_WAIT || (!wait.is_zero() && gate.waiters >= MAX_GATE_WAITERS) {
+            return Admission::Reject(wait);
+        }
+        gate.next_slot = Some(slot + MIN_REQUEST_INTERVAL);
+        if !wait.is_zero() {
+            gate.waiters += 1;
+        }
+        Admission::Go(slot)
+    }
 
-        // Update last request time after any wait
-        let mut last_guard = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
-        *last_guard = Some(Instant::now());
+    /// Whether a 429 cooldown is still running at `now`.
+    fn cooling_down(&self, now: Instant) -> bool {
+        let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.cooldown_until.is_some_and(|until| until > now)
+    }
+
+    /// Record a 429: block every client until `now + wait` (capped at
+    /// `MAX_COOLDOWN`). Never shortens a cooldown that is already longer.
+    fn note_rate_limited(&self, now: Instant, wait: Duration) {
+        let until = now + wait.min(MAX_COOLDOWN);
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.cooldown_until.is_none_or(|current| current < until) {
+            gate.cooldown_until = Some(until);
+        }
+    }
+
+    fn rejected(&self, wait: Duration) -> NexusError {
+        NexusError::RateLimited {
+            retry_after: wait.as_secs_f64().ceil() as u64,
+            hourly_remaining: self.hourly_remaining_value(),
+            daily_remaining: self.daily_remaining_value(),
+        }
+    }
+
+    /// Wait for a send slot. Fails fast with `RateLimited` when the gate is
+    /// blocked longer than `MAX_GATE_WAIT` or too many requests are queued.
+    async fn throttle(&self) -> Result<()> {
+        loop {
+            let slot = match self.reserve(Instant::now()) {
+                Admission::Go(slot) => slot,
+                Admission::Reject(wait) => {
+                    log::debug!(
+                        "NexusMods request rejected by shared rate-limit gate ({}s left)",
+                        wait.as_secs()
+                    );
+                    return Err(self.rejected(wait));
+                }
+            };
+            let now = Instant::now();
+            if slot <= now {
+                return Ok(());
+            }
+            {
+                let _waiter = WaiterGuard(self);
+                tokio::time::sleep_until(tokio::time::Instant::from_std(slot)).await;
+            }
+            // A 429 seen by another request while we slept starts a new
+            // cooldown; queue again behind it rather than sending now.
+            if !self.cooling_down(Instant::now()) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Handle a 429: work out the backoff (the larger of `Retry-After` and
+    /// `base_wait_secs`, capped at `MAX_COOLDOWN`) and start the shared
+    /// cooldown so every other client waits too. Returns the backoff.
+    fn on_429(&self, response: &reqwest::Response, base_wait_secs: u64) -> Duration {
+        let header = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        let wait = backoff_for_429(header, base_wait_secs);
+        self.note_rate_limited(Instant::now(), wait);
+        wait
     }
 
     /// Parse rate limit headers from a response and update internal state.
@@ -397,7 +519,11 @@ pub struct NexusClient {
     /// Separate client for file downloads — no `Accept: application/json`,
     /// longer timeouts (10 min per-request + 30s connect).
     download_client: reqwest::Client,
-    rate_limit: RateLimitState,
+    /// Process-wide gate (`SHARED_RATE_LIMIT`), not per-client state.
+    rate_limit: Arc<RateLimitState>,
+    /// Hash of the credential header, so cached per-user data (endorsements)
+    /// is never served to a different account.
+    auth_fingerprint: u64,
     /// When created from OAuth, premium status is known from the JWT claims
     /// and we don't need to hit the v1 REST API (which doesn't support Bearer
     /// tokens reliably for /users/validate.json).
@@ -459,6 +585,13 @@ impl NexusClient {
     }
 
     fn build_with_headers(mut headers: HeaderMap) -> Self {
+        let auth_fingerprint = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            headers.get("apikey").map(HeaderValue::as_bytes).hash(&mut hasher);
+            headers.get(AUTHORIZATION).map(HeaderValue::as_bytes).hash(&mut hasher);
+            hasher.finish()
+        };
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let ua = format!("Corkscrew/{}", env!("CARGO_PKG_VERSION"));
         headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap());
@@ -494,7 +627,8 @@ impl NexusClient {
         Self {
             client,
             download_client,
-            rate_limit: RateLimitState::new(),
+            rate_limit: Arc::clone(&SHARED_RATE_LIMIT),
+            auth_fingerprint,
             oauth_premium: None,
         }
     }
@@ -515,7 +649,7 @@ impl NexusClient {
         let mut last_retry_after: u64 = 0;
 
         for (attempt, base_wait) in BACKOFFS.iter().copied().enumerate() {
-            self.rate_limit.throttle().await;
+            self.rate_limit.throttle().await?;
 
             let response = self.client.get(url).send().await?;
             self.rate_limit.update_from_response(&response);
@@ -535,28 +669,23 @@ impl NexusClient {
                 return Ok(response.json().await?);
             }
 
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(base_wait);
-            last_retry_after = retry_after;
+            let wait = self.rate_limit.on_429(&response, base_wait);
+            last_retry_after = wait.as_secs();
 
-            // Last attempt — give up before sleeping again.
-            if attempt + 1 == BACKOFFS.len() {
+            // Last attempt, or the server wants longer than we'll sleep —
+            // give up rather than park this request.
+            if attempt + 1 == BACKOFFS.len() || wait > MAX_GATE_WAIT {
                 break;
             }
 
-            let wait = retry_after.max(base_wait);
             log::warn!(
                 "NexusMods API 429 (attempt {}/{}). Retrying after {}s. URL: {}",
                 attempt + 1,
                 BACKOFFS.len(),
-                wait,
+                wait.as_secs(),
                 url
             );
-            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            tokio::time::sleep(wait).await;
         }
 
         Err(NexusError::RateLimited {
@@ -704,7 +833,7 @@ impl NexusClient {
         let mut last_retry_after: u64 = 0;
 
         for (attempt, base_wait) in BACKOFFS.iter().copied().enumerate() {
-            self.rate_limit.throttle().await;
+            self.rate_limit.throttle().await?;
 
             let response = self.client.get(&url).send().await?;
             self.rate_limit.update_from_response(&response);
@@ -728,26 +857,20 @@ impl NexusClient {
                 return Ok(links);
             }
 
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(base_wait);
-            last_retry_after = retry_after;
+            let wait = self.rate_limit.on_429(&response, base_wait);
+            last_retry_after = wait.as_secs();
 
-            if attempt + 1 == BACKOFFS.len() {
+            if attempt + 1 == BACKOFFS.len() || wait > MAX_GATE_WAIT {
                 break;
             }
 
-            let wait = retry_after.max(base_wait);
             log::warn!(
                 "NexusMods 429 on download_link (attempt {}/{}). Retrying after {}s.",
                 attempt + 1,
                 BACKOFFS.len(),
-                wait
+                wait.as_secs()
             );
-            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            tokio::time::sleep(wait).await;
         }
 
         Err(NexusError::RateLimited {
@@ -990,7 +1113,7 @@ impl NexusClient {
         url: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        self.rate_limit.throttle().await;
+        self.rate_limit.throttle().await?;
 
         let mut req = self.client.post(url);
         if let Some(b) = body {
@@ -1002,14 +1125,9 @@ impl NexusClient {
         let status = response.status();
 
         if status.as_u16() == 429 {
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(5);
+            let wait = self.rate_limit.on_429(&response, 5);
             return Err(NexusError::RateLimited {
-                retry_after,
+                retry_after: wait.as_secs(),
                 hourly_remaining: self.rate_limit.hourly_remaining_value(),
                 daily_remaining: self.rate_limit.daily_remaining_value(),
             });
@@ -1041,6 +1159,7 @@ impl NexusClient {
         let url = format!("{NEXUS_API_BASE}/games/{game_slug}/mods/{mod_id}/endorse.json");
         let body = version.map(|v| serde_json::json!({ "Version": v }));
         let json = self.post_json(&url, body).await?;
+        invalidate_endorsements_cache();
         Ok(EndorseResponse {
             status: json
                 .get("status")
@@ -1059,6 +1178,7 @@ impl NexusClient {
     pub async fn abstain_mod(&self, game_slug: &str, mod_id: i64) -> Result<EndorseResponse> {
         let url = format!("{NEXUS_API_BASE}/games/{game_slug}/mods/{mod_id}/abstain.json");
         let json = self.post_json(&url, None).await?;
+        invalidate_endorsements_cache();
         Ok(EndorseResponse {
             status: json
                 .get("status")
@@ -1071,6 +1191,30 @@ impl NexusClient {
                 .unwrap_or("")
                 .to_string(),
         })
+    }
+
+    /// `get_user_endorsements`, served from a short-lived app-wide cache.
+    ///
+    /// The Mods page asks for the full list on every reload; during bulk
+    /// updates that became hundreds of requests a minute (issue #243).
+    /// Concurrent callers share one in-flight fetch. Errors aren't cached.
+    pub async fn get_user_endorsements_cached(&self) -> Result<Vec<UserEndorsement>> {
+        let mut cache = ENDORSEMENTS_CACHE.lock().await;
+        let generation = ENDORSEMENTS_GENERATION.load(Ordering::Acquire);
+        if let Some(hit) = cache
+            .as_ref()
+            .filter(|c| c.is_fresh(self.auth_fingerprint, generation, Instant::now()))
+        {
+            return Ok(hit.data.clone());
+        }
+        let data = self.get_user_endorsements().await?;
+        *cache = Some(CachedEndorsements {
+            auth_fingerprint: self.auth_fingerprint,
+            generation,
+            fetched_at: Instant::now(),
+            data: data.clone(),
+        });
+        Ok(data)
     }
 
     /// Get the user's endorsement list to determine which mods they've endorsed.
@@ -1104,6 +1248,35 @@ impl NexusClient {
 // ---------------------------------------------------------------------------
 // Endorsement types
 // ---------------------------------------------------------------------------
+
+/// How long a fetched endorsement list is reused.
+const ENDORSEMENTS_TTL: Duration = Duration::from_secs(60);
+
+/// Bumped by endorse/abstain so the next read refetches. A counter rather
+/// than clearing the cache, so it never waits on an in-flight fetch.
+static ENDORSEMENTS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+static ENDORSEMENTS_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedEndorsements>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+fn invalidate_endorsements_cache() {
+    ENDORSEMENTS_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+struct CachedEndorsements {
+    auth_fingerprint: u64,
+    generation: u64,
+    fetched_at: Instant,
+    data: Vec<UserEndorsement>,
+}
+
+impl CachedEndorsements {
+    fn is_fresh(&self, auth_fingerprint: u64, generation: u64, now: Instant) -> bool {
+        self.auth_fingerprint == auth_fingerprint
+            && self.generation == generation
+            && now.saturating_duration_since(self.fetched_at) < ENDORSEMENTS_TTL
+    }
+}
 
 /// Response from an endorse/abstain API call.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1597,5 +1770,154 @@ mod tests {
     fn parse_nxm_link_bad_path() {
         let result = NXMLink::parse("nxm://skyrim/wrong/12345/path/67890");
         assert!(result.is_err());
+    }
+
+    // -- shared rate-limit gate (issue #243) --------------------------------
+
+    #[test]
+    fn every_client_shares_one_rate_limit_gate() {
+        let a = NexusClient::new("key-a".into());
+        let b = NexusClient::with_bearer("token-b");
+        let c = NexusClient::from_auth_method(&crate::oauth::AuthMethod::ApiKey("key-c".into()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&a.rate_limit, &b.rate_limit));
+        assert!(Arc::ptr_eq(&a.rate_limit, &c.rate_limit));
+        assert!(Arc::ptr_eq(&a.rate_limit, &SHARED_RATE_LIMIT));
+    }
+
+    #[test]
+    fn auth_fingerprint_differs_per_credential() {
+        let a1 = NexusClient::new("key-a".into());
+        let a2 = NexusClient::new("key-a".into());
+        let b = NexusClient::new("key-b".into());
+        let bearer = NexusClient::with_bearer("key-a");
+        assert_eq!(a1.auth_fingerprint, a2.auth_fingerprint);
+        assert_ne!(a1.auth_fingerprint, b.auth_fingerprint);
+        assert_ne!(a1.auth_fingerprint, bearer.auth_fingerprint);
+    }
+
+    #[test]
+    fn gate_spaces_concurrent_requests_one_second_apart() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        assert_eq!(gate.reserve(now), Admission::Go(now));
+        assert_eq!(gate.reserve(now), Admission::Go(now + MIN_REQUEST_INTERVAL));
+        assert_eq!(gate.reserve(now), Admission::Go(now + 2 * MIN_REQUEST_INTERVAL));
+    }
+
+    #[test]
+    fn cooldown_from_one_429_blocks_every_caller_and_releases_them_spaced() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(30));
+        assert!(gate.cooling_down(now));
+        let until = now + Duration::from_secs(30);
+        // Waiters are released one per interval after the cooldown, not all at once.
+        assert_eq!(gate.reserve(now), Admission::Go(until));
+        assert_eq!(gate.reserve(now), Admission::Go(until + MIN_REQUEST_INTERVAL));
+        assert!(!gate.cooling_down(until));
+    }
+
+    #[test]
+    fn long_cooldown_fails_fast_instead_of_queueing() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(600));
+        assert_eq!(gate.reserve(now), Admission::Reject(Duration::from_secs(600)));
+        // Rejections don't consume slots or count as waiters.
+        assert_eq!(gate.gate.lock().unwrap().waiters, 0);
+        assert!(gate.gate.lock().unwrap().next_slot.is_none());
+    }
+
+    #[test]
+    fn waiter_cap_rejects_runaway_fan_out() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(1));
+        let mut admitted = 0;
+        let mut rejected = 0;
+        for _ in 0..1_650 {
+            match gate.reserve(now) {
+                Admission::Go(_) => admitted += 1,
+                Admission::Reject(_) => rejected += 1,
+            }
+        }
+        assert!(admitted <= MAX_GATE_WAITERS);
+        assert_eq!(admitted + rejected, 1_650);
+        assert!(rejected > 1_500);
+    }
+
+    #[test]
+    fn cooldown_is_never_shortened_and_is_capped() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        gate.note_rate_limited(now, Duration::from_secs(40));
+        gate.note_rate_limited(now, Duration::from_secs(5));
+        assert_eq!(
+            gate.gate.lock().unwrap().cooldown_until,
+            Some(now + Duration::from_secs(40))
+        );
+        gate.note_rate_limited(now, Duration::MAX);
+        assert_eq!(gate.gate.lock().unwrap().cooldown_until, Some(now + MAX_COOLDOWN));
+    }
+
+    #[test]
+    fn backoff_for_429_handles_retry_after_safely() {
+        assert_eq!(backoff_for_429(Some("30"), 5), Duration::from_secs(30));
+        assert_eq!(backoff_for_429(Some(" 2 "), 5), Duration::from_secs(5));
+        assert_eq!(backoff_for_429(Some("0"), 15), Duration::from_secs(15));
+        assert_eq!(backoff_for_429(None, 15), Duration::from_secs(15));
+        assert_eq!(backoff_for_429(Some("-1"), 5), Duration::from_secs(5));
+        assert_eq!(
+            backoff_for_429(Some("Wed, 21 Oct 2015 07:28:00 GMT"), 5),
+            Duration::from_secs(5)
+        );
+        assert_eq!(backoff_for_429(Some("18446744073709551615"), 5), MAX_COOLDOWN);
+    }
+
+    #[tokio::test]
+    async fn throttle_waits_out_shared_cooldown_then_proceeds() {
+        let gate = RateLimitState::new();
+        gate.note_rate_limited(Instant::now(), Duration::from_millis(200));
+        let started = Instant::now();
+        gate.throttle().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(190));
+        assert_eq!(gate.gate.lock().unwrap().waiters, 0);
+    }
+
+    #[tokio::test]
+    async fn throttle_rejects_with_rate_limited_during_long_cooldown() {
+        let gate = RateLimitState::new();
+        gate.note_rate_limited(Instant::now(), Duration::from_secs(300));
+        match gate.throttle().await {
+            Err(NexusError::RateLimited { retry_after, .. }) => {
+                assert!((299..=300).contains(&retry_after))
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_releases_its_waiter_count() {
+        let gate = RateLimitState::new();
+        gate.note_rate_limited(Instant::now(), Duration::from_secs(30));
+        let res = tokio::time::timeout(Duration::from_millis(20), gate.throttle()).await;
+        assert!(res.is_err());
+        assert_eq!(gate.gate.lock().unwrap().waiters, 0);
+    }
+
+    #[test]
+    fn endorsement_cache_freshness() {
+        let now = Instant::now();
+        let entry = CachedEndorsements {
+            auth_fingerprint: 7,
+            generation: 3,
+            fetched_at: now,
+            data: Vec::new(),
+        };
+        assert!(entry.is_fresh(7, 3, now + Duration::from_secs(59)));
+        assert!(!entry.is_fresh(7, 3, now + ENDORSEMENTS_TTL));
+        assert!(!entry.is_fresh(8, 3, now), "other account must not hit");
+        assert!(!entry.is_fresh(7, 4, now), "endorse/abstain must invalidate");
     }
 }

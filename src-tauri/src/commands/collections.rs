@@ -1292,7 +1292,7 @@ pub async fn abstain_mod(game_slug: String, mod_id: i64) -> Result<nexus::Endors
 pub async fn get_user_endorsements() -> Result<Vec<nexus::UserEndorsement>, String> {
     let client = nexus_client().await?;
     client
-        .get_user_endorsements()
+        .get_user_endorsements_cached()
         .await
         .map_err(|e| e.to_string())
 }
