@@ -368,6 +368,57 @@ struct GateState {
     /// Future slots given back by cancelled waiters, handed out again
     /// before extending the tail so a cancellation doesn't delay others.
     free_slots: BTreeSet<Instant>,
+    /// When the gate last let a request through.
+    last_sent: Option<Instant>,
+}
+
+impl GateState {
+    fn remove_pending(&mut self, slot: Instant) {
+        if let Some(count) = self.pending.get_mut(&slot) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending.remove(&slot);
+            }
+        }
+    }
+
+    /// Earliest instant anything may be sent: not before `now`, not inside a
+    /// cooldown, and at least `MIN_REQUEST_INTERVAL` after the last send.
+    fn earliest_send(&self, now: Instant) -> Instant {
+        let mut earliest = now;
+        if let Some(until) = self.cooldown_until {
+            earliest = earliest.max(until);
+        }
+        if let Some(last) = self.last_sent {
+            earliest = earliest.max(last + MIN_REQUEST_INTERVAL);
+        }
+        earliest
+    }
+
+    /// If the queue's head is before `target`, move every queued slot (and
+    /// the free slots and the tail) back by the same amount so the head lands
+    /// on `target`. Keeps waiters in order and spaced. Used for a new
+    /// cooldown and for slots that went overdue (system sleep, runtime stall)
+    /// so they don't all fire at once.
+    fn shift_queue_to(&mut self, target: Instant) {
+        let Some((&head, _)) = self.pending.first_key_value() else {
+            return;
+        };
+        if head >= target {
+            return;
+        }
+        let delta = target - head;
+        self.pending = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|(slot, count)| (slot + delta, count))
+            .collect();
+        self.free_slots = std::mem::take(&mut self.free_slots)
+            .into_iter()
+            .map(|slot| slot + delta)
+            .collect();
+        self.next_slot = self.next_slot.map(|next| next + delta);
+        self.shift_total += delta;
+    }
 }
 
 /// Outcome of asking the gate for a send slot.
@@ -410,15 +461,11 @@ impl WaiterGuard<'_> {
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         let mut gate = self.state.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = self.current_slot(&gate);
-        if let Some(count) = gate.pending.get_mut(&slot) {
-            *count -= 1;
-            if *count == 0 {
-                gate.pending.remove(&slot);
-            }
-        }
         gate.waiters = gate.waiters.saturating_sub(1);
+        // A used slot already left `pending` in `on_wake`.
         if !self.used {
+            let slot = self.current_slot(&gate);
+            gate.remove_pending(slot);
             release_slot(&mut gate, slot);
         }
     }
@@ -427,16 +474,14 @@ impl Drop for WaiterGuard<'_> {
 /// What a waiter does when its sleep ends.
 #[derive(Debug, PartialEq)]
 enum Wake {
-    /// Its slot was pushed back by a cooldown; sleep until this instant.
+    /// Its slot was pushed back (cooldown, or re-spacing after the queue
+    /// went overdue); sleep until this instant.
     Sleep(Instant),
     /// A cooldown pushed its slot past `MAX_GATE_WAIT` from when it queued;
     /// give the slot back and fail with `RateLimited` (slot is this far off).
     Reject(Duration),
     /// Send now.
     Go,
-    /// A cooldown is running that its slot wasn't shifted past (shouldn't
-    /// happen); give the slot back and queue again.
-    Requeue,
 }
 
 /// Return an unused slot: roll the tail back if it was the last one handed
@@ -479,7 +524,9 @@ impl RateLimitState {
     /// in `pending` until the waiter's guard drops.
     fn reserve_with_shift(&self, now: Instant) -> (Admission, Duration) {
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let earliest = gate.cooldown_until.map_or(now, |until| until.max(now));
+        let earliest = gate.earliest_send(now);
+        // Waiters that went overdue keep their place ahead of this caller.
+        gate.shift_queue_to(earliest);
         // Free slots before `earliest` can't be used any more.
         gate.free_slots = gate.free_slots.split_off(&earliest);
         let hole = gate.free_slots.first().copied();
@@ -494,7 +541,9 @@ impl RateLimitState {
             }
             None => gate.next_slot = Some(slot + MIN_REQUEST_INTERVAL),
         }
-        if !wait.is_zero() {
+        if wait.is_zero() {
+            gate.last_sent = Some(now);
+        } else {
             gate.waiters += 1;
             *gate.pending.entry(slot).or_insert(0) += 1;
         }
@@ -509,16 +558,28 @@ impl RateLimitState {
     }
 
     /// Decide what a waiter does when its sleep ends at `now`.
+    ///
+    /// A due slot doesn't mean "send": after a system sleep or a stalled
+    /// runtime several slots can be overdue at once. The queue is re-spaced
+    /// from the real send time first, so only the head goes now and the rest
+    /// follow `MIN_REQUEST_INTERVAL` apart, in order.
     fn on_wake(&self, waiter: &WaiterGuard<'_>, now: Instant) -> Wake {
-        let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = waiter.current_slot(&gate);
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = waiter.current_slot(&gate);
+        if slot <= now {
+            let earliest = gate.earliest_send(now);
+            gate.shift_queue_to(earliest);
+            slot = waiter.current_slot(&gate);
+        }
         if slot.saturating_duration_since(waiter.reserved_at) > MAX_GATE_WAIT {
             Wake::Reject(slot.saturating_duration_since(now))
         } else if slot > now {
             Wake::Sleep(slot)
-        } else if gate.cooldown_until.is_some_and(|until| until > now) {
-            Wake::Requeue
         } else {
+            // Leave the queue now, under the same lock, so the next waiter
+            // is spaced from this send. The caller must mark the guard used.
+            gate.remove_pending(slot);
+            gate.last_sent = Some(now);
             Wake::Go
         }
     }
@@ -531,28 +592,11 @@ impl RateLimitState {
         if gate.cooldown_until.is_none_or(|current| current < until) {
             gate.cooldown_until = Some(until);
         }
-        let until = gate.cooldown_until.unwrap_or(until);
         // Push the whole queue back so its head lands on the end of the
-        // cooldown. Shifting every slot by the same amount keeps waiters in
-        // order and spaced, instead of the ones caught by the cooldown
-        // requeueing behind everyone else.
-        let Some((&head, _)) = gate.pending.first_key_value() else {
-            return;
-        };
-        if head >= until {
-            return;
-        }
-        let delta = until - head;
-        gate.pending = std::mem::take(&mut gate.pending)
-            .into_iter()
-            .map(|(slot, count)| (slot + delta, count))
-            .collect();
-        gate.free_slots = std::mem::take(&mut gate.free_slots)
-            .into_iter()
-            .map(|slot| slot + delta)
-            .collect();
-        gate.next_slot = gate.next_slot.map(|next| next + delta);
-        gate.shift_total += delta;
+        // cooldown, instead of the waiters caught by it requeueing behind
+        // everyone else.
+        let until = gate.cooldown_until.unwrap_or(until);
+        gate.shift_queue_to(until);
     }
 
     fn rejected(&self, wait: Duration) -> NexusError {
@@ -566,43 +610,41 @@ impl RateLimitState {
     /// Wait for a send slot. Fails fast with `RateLimited` when the gate is
     /// blocked longer than `MAX_GATE_WAIT` or too many requests are queued.
     async fn throttle(&self) -> Result<()> {
-        'requeue: loop {
-            let now = Instant::now();
-            let (admission, shift) = self.reserve_with_shift(now);
-            let slot = match admission {
-                Admission::Go(slot) => slot,
-                Admission::Reject(wait) => {
-                    log::debug!(
-                        "NexusMods request rejected by shared rate-limit gate ({}s left)",
-                        wait.as_secs()
-                    );
-                    return Err(self.rejected(wait));
-                }
-            };
-            if slot <= now {
-                return Ok(());
+        let now = Instant::now();
+        let (admission, shift) = self.reserve_with_shift(now);
+        let slot = match admission {
+            Admission::Go(slot) => slot,
+            Admission::Reject(wait) => {
+                log::debug!(
+                    "NexusMods request rejected by shared rate-limit gate ({}s left)",
+                    wait.as_secs()
+                );
+                return Err(self.rejected(wait));
             }
-            let mut waiter = WaiterGuard {
-                state: self,
-                slot,
-                shift,
-                reserved_at: now,
-                used: false,
-            };
-            let mut target = slot;
-            loop {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
-                match self.on_wake(&waiter, Instant::now()) {
-                    // A 429 seen while we slept pushed the queue back.
-                    Wake::Sleep(next) => target = next,
-                    Wake::Go => {
-                        waiter.used = true;
-                        return Ok(());
-                    }
-                    Wake::Requeue => continue 'requeue,
-                    // Dropping the guard gives the slot back.
-                    Wake::Reject(wait) => return Err(self.rejected(wait)),
+        };
+        if slot <= now {
+            return Ok(());
+        }
+        let mut waiter = WaiterGuard {
+            state: self,
+            slot,
+            shift,
+            reserved_at: now,
+            used: false,
+        };
+        let mut target = slot;
+        loop {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+            match self.on_wake(&waiter, Instant::now()) {
+                // A 429, or re-spacing after the queue went overdue, moved
+                // our slot back.
+                Wake::Sleep(next) => target = next,
+                Wake::Go => {
+                    waiter.used = true;
+                    return Ok(());
                 }
+                // Dropping the guard gives the slot back.
+                Wake::Reject(wait) => return Err(self.rejected(wait)),
             }
         }
     }
@@ -2224,6 +2266,119 @@ mod tests {
         let state = gate.gate.lock().unwrap();
         assert_eq!(state.waiters, 0);
         assert!(state.pending.is_empty());
+    }
+
+    /// Reserve `n` queued slots at `now` (behind a cooldown so none is
+    /// admitted immediately) and return their guards.
+    fn queue_waiters(gate: &RateLimitState, now: Instant, n: u32) -> Vec<WaiterGuard<'_>> {
+        gate.note_rate_limited(now, Duration::from_secs(1));
+        (0..n)
+            .map(|i| {
+                let (admission, shift) = gate.reserve_with_shift(now);
+                let slot = now + Duration::from_secs(1) + i * MIN_REQUEST_INTERVAL;
+                assert_eq!(admission, Admission::Go(slot));
+                WaiterGuard {
+                    state: gate,
+                    slot,
+                    shift,
+                    reserved_at: now,
+                    used: false,
+                }
+            })
+            .collect()
+    }
+
+    /// Wake every guard at `at` (in `order`); send the ones told `Go`.
+    fn wake_all(
+        gate: &RateLimitState,
+        guards: &mut [WaiterGuard<'_>],
+        order: &[usize],
+        at: Instant,
+    ) -> Vec<usize> {
+        let mut sent = Vec::new();
+        for &i in order {
+            if guards[i].used {
+                continue;
+            }
+            if gate.on_wake(&guards[i], at) == Wake::Go {
+                guards[i].used = true;
+                sent.push(i);
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn overdue_waiters_waking_together_are_re_spaced_in_order() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        let mut guards = queue_waiters(&gate, now, 4);
+        // The machine sleeps: all four slots (now+1s..now+4s) are long past
+        // when the waiters wake, at the same instant and out of order.
+        let resume = now + Duration::from_secs(20);
+        let sent = wake_all(&gate, &mut guards, &[2, 3, 0, 1], resume);
+        assert_eq!(sent, vec![0], "only the head may send immediately");
+
+        // The rest were re-spaced from the real send time, in queue order.
+        for (i, guard) in guards.iter().enumerate().skip(1) {
+            let expected = resume + i as u32 * MIN_REQUEST_INTERVAL;
+            assert_eq!(gate.on_wake(guard, resume), Wake::Sleep(expected));
+        }
+        // Each then goes at its own re-spaced time, one per interval.
+        for i in 1..4u32 {
+            let at = resume + i * MIN_REQUEST_INTERVAL;
+            assert_eq!(wake_all(&gate, &mut guards, &[3, 2, 1], at), vec![i as usize]);
+        }
+        // A newcomer at resume queues behind all of them.
+        assert_eq!(gate.reserve(resume), Admission::Go(resume + 4 * MIN_REQUEST_INTERVAL));
+    }
+
+    #[test]
+    fn newcomer_after_stall_queues_behind_overdue_waiters() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        let mut guards = queue_waiters(&gate, now, 2);
+        let resume = now + Duration::from_secs(20);
+        // The newcomer runs before either overdue waiter has been polled.
+        assert_eq!(gate.reserve(resume), Admission::Go(resume + 2 * MIN_REQUEST_INTERVAL));
+        assert_eq!(wake_all(&gate, &mut guards, &[1, 0], resume), vec![0]);
+        assert_eq!(
+            gate.on_wake(&guards[1], resume),
+            Wake::Sleep(resume + MIN_REQUEST_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn overdue_re_spacing_respects_cap_and_returns_slots() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        let mut guards = queue_waiters(&gate, now, 3);
+        // Woken 59.5s after queueing: the head sends; the others' re-spaced
+        // slots would put them past MAX_GATE_WAIT, so they fail fast.
+        let resume = now + Duration::from_millis(59_500);
+        assert_eq!(wake_all(&gate, &mut guards, &[0], resume), vec![0]);
+        assert!(matches!(gate.on_wake(&guards[1], resume), Wake::Reject(_)));
+        assert!(matches!(gate.on_wake(&guards[2], resume), Wake::Reject(_)));
+        drop(guards);
+        let state = gate.gate.lock().unwrap();
+        assert!(state.pending.is_empty());
+        assert_eq!(state.waiters, 0);
+        assert!(state.free_slots.is_empty());
+        assert_eq!(state.next_slot, Some(resume + MIN_REQUEST_INTERVAL));
+    }
+
+    #[test]
+    fn overdue_waiter_does_not_send_inside_a_cooldown() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        let mut guards = queue_waiters(&gate, now, 1);
+        let resume = now + Duration::from_secs(20);
+        // Set the cooldown directly so the queue isn't shifted with it: the
+        // overdue waiter must still be re-spaced to the cooldown end.
+        let until = resume + Duration::from_secs(5);
+        gate.gate.lock().unwrap().cooldown_until = Some(until);
+        assert_eq!(wake_all(&gate, &mut guards, &[0], resume), Vec::<usize>::new());
+        assert_eq!(gate.on_wake(&guards[0], resume), Wake::Sleep(until));
     }
 
     #[tokio::test]
