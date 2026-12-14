@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -335,6 +335,16 @@ pub(crate) async fn send_gated(request: reqwest::RequestBuilder) -> Result<reqwe
     SHARED_RATE_LIMIT.send(request).await
 }
 
+/// `send_gated`, but gives up as soon as `cancel` is set, whether still
+/// queued at the gate or just admitted. Returns `Ok(None)` when cancelled;
+/// the request is then never sent.
+pub(crate) async fn send_gated_unless_cancelled(
+    request: reqwest::RequestBuilder,
+    cancel: &AtomicBool,
+) -> Result<Option<reqwest::Response>> {
+    SHARED_RATE_LIMIT.send_unless_cancelled(request, cancel).await
+}
+
 /// Whether `url` is a NexusMods API endpoint (and so must go through the
 /// gate), as opposed to a CDN or other download host.
 pub(crate) fn is_nexus_api_url(url: &str) -> bool {
@@ -355,6 +365,8 @@ pub(crate) const MAX_GATE_WAIT: Duration = Duration::from_secs(60);
 /// Most requests allowed to sleep at the gate at once. Further callers fail
 /// fast, so a runaway caller can't build an unbounded queue of waiters.
 const MAX_GATE_WAITERS: usize = 64;
+/// How often a cancellable request queued at the gate checks its cancel flag.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The one rate-limit gate shared by every `NexusClient` in the process.
 /// Commands build a fresh client per call, so per-client state would never
@@ -664,6 +676,35 @@ impl RateLimitState {
     /// returned as-is; callers handle its status.
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         self.throttle().await?;
+        self.send_admitted(request).await
+    }
+
+    /// `send`, checking `cancel` while queued at the gate and again right
+    /// before sending. Returns `Ok(None)` without sending when cancelled.
+    /// Dropping the queued `throttle` gives its slot back to the gate.
+    async fn send_unless_cancelled(
+        &self,
+        request: reqwest::RequestBuilder,
+        cancel: &AtomicBool,
+    ) -> Result<Option<reqwest::Response>> {
+        let cancelled = async {
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => return Ok(None),
+            admitted = self.throttle() => admitted?,
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.send_admitted(request).await.map(Some)
+    }
+
+    /// Send a request the gate has already admitted.
+    async fn send_admitted(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let response = request.send().await?;
         self.update_from_response(&response);
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -2082,6 +2123,59 @@ mod tests {
         gate.throttle().await.unwrap();
         assert!(started.elapsed() >= Duration::from_millis(190));
         assert_eq!(gate.gate.lock().unwrap().waiters, 0);
+    }
+
+    /// A request that fails with a connection error if it is ever sent.
+    fn unsendable_request() -> reqwest::RequestBuilder {
+        reqwest::Client::new().get("http://127.0.0.1:1/")
+    }
+
+    #[tokio::test]
+    async fn cancel_while_queued_at_gate_sends_nothing() {
+        let gate = RateLimitState::new();
+        gate.note_rate_limited(Instant::now(), Duration::from_secs(30));
+        let token = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&token);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let sent = gate
+            .send_unless_cancelled(unsendable_request(), &token)
+            .await
+            .unwrap();
+        assert!(sent.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The abandoned slot went back to the gate.
+        let state = gate.gate.lock().unwrap();
+        assert_eq!(state.waiters, 0);
+        assert!(state.pending.is_empty());
+        assert!(state.last_sent.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_is_not_sent_even_when_gate_is_open() {
+        let gate = RateLimitState::new();
+        let token = AtomicBool::new(true);
+        let sent = gate
+            .send_unless_cancelled(unsendable_request(), &token)
+            .await
+            .unwrap();
+        assert!(sent.is_none());
+        assert!(gate.gate.lock().unwrap().last_sent.is_none());
+    }
+
+    #[tokio::test]
+    async fn uncancelled_request_goes_through_the_gate() {
+        let gate = RateLimitState::new();
+        let token = AtomicBool::new(false);
+        // Sent: the connection to the closed port fails.
+        assert!(matches!(
+            gate.send_unless_cancelled(unsendable_request(), &token).await,
+            Err(NexusError::Http(_))
+        ));
+        assert!(gate.gate.lock().unwrap().last_sent.is_some());
     }
 
     #[tokio::test]

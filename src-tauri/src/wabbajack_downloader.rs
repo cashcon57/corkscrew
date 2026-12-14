@@ -233,6 +233,25 @@ impl WjDownloader {
         }
     }
 
+    /// Send a Nexus API request through the app-wide rate-limit gate and 429
+    /// cooldown. The gate can hold a request for up to `MAX_GATE_WAIT`, so a
+    /// cancel during (or right after) that wait returns `Cancelled` and the
+    /// request is never sent.
+    async fn send_nexus_api(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, WjDownloadError> {
+        match self.cancel_token.as_deref() {
+            Some(cancel) => crate::nexus::send_gated_unless_cancelled(request, cancel)
+                .await
+                .map_err(nexus_gate_error)?
+                .ok_or(WjDownloadError::Cancelled),
+            None => crate::nexus::send_gated(request)
+                .await
+                .map_err(nexus_gate_error),
+        }
+    }
+
     /// The directory this downloader writes archives into. Lets callers
     /// distinguish this install's downloads from shared-cache paths resolved
     /// via the download registry.
@@ -281,10 +300,7 @@ impl WjDownloader {
                 "NexusMods authentication required for downloads. Sign in via Settings.".into(),
             ));
         };
-        // Share the app-wide Nexus rate-limit gate and 429 cooldown.
-        let resp = crate::nexus::send_gated(request)
-            .await
-            .map_err(nexus_gate_error)?;
+        let resp = self.send_nexus_api(request).await?;
 
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let header = resp
@@ -2060,6 +2076,18 @@ mod tests {
             dl.pause_before_retry(1, Some(&limited), Some(RATE_LIMIT_WAIT_BUDGET)).await,
             RetryPause::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_install_sends_no_nexus_request() {
+        let mut dl = WjDownloader::new(None, None, false, std::env::temp_dir());
+        dl.set_cancel_token(Arc::new(AtomicBool::new(true)));
+        // Would fail with a connection error if it were sent.
+        let request = dl.http_client.get("http://127.0.0.1:1/");
+        assert!(matches!(
+            dl.send_nexus_api(request).await,
+            Err(WjDownloadError::Cancelled)
+        ));
     }
 
     #[tokio::test]
