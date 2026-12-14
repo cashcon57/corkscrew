@@ -392,9 +392,17 @@ struct GateState {
     free_slots: BTreeSet<Instant>,
     /// When the gate last let a request through.
     last_sent: Option<Instant>,
+    /// `last_sent` before the latest admission, restored if that admission
+    /// is handed back unused.
+    prev_sent: Option<Instant>,
 }
 
 impl GateState {
+    fn mark_sent(&mut self, now: Instant) {
+        self.prev_sent = self.last_sent;
+        self.last_sent = Some(now);
+    }
+
     fn remove_pending(&mut self, slot: Instant) {
         if let Some(count) = self.pending.get_mut(&slot) {
             *count -= 1;
@@ -450,6 +458,18 @@ enum Admission {
     Go(Instant),
     /// Rejected; the gate is blocked for at least this long.
     Reject(Duration),
+}
+
+/// A send slot `throttle` handed out. If the request is then not sent,
+/// `unadmit` gives it back.
+#[derive(Debug)]
+struct Admitted {
+    /// Slot as reserved, before any later cooldown shift.
+    slot: Instant,
+    /// `shift_total` at reservation time.
+    shift: Duration,
+    /// When the gate recorded the send (`last_sent`).
+    sent_at: Instant,
 }
 
 /// Tracks NexusMods API rate limit state from response headers and gates
@@ -564,7 +584,7 @@ impl RateLimitState {
             None => gate.next_slot = Some(slot + MIN_REQUEST_INTERVAL),
         }
         if wait.is_zero() {
-            gate.last_sent = Some(now);
+            gate.mark_sent(now);
         } else {
             gate.waiters += 1;
             *gate.pending.entry(slot).or_insert(0) += 1;
@@ -601,7 +621,7 @@ impl RateLimitState {
             // Leave the queue now, under the same lock, so the next waiter
             // is spaced from this send. The caller must mark the guard used.
             gate.remove_pending(slot);
-            gate.last_sent = Some(now);
+            gate.mark_sent(now);
             Wake::Go
         }
     }
@@ -631,7 +651,7 @@ impl RateLimitState {
 
     /// Wait for a send slot. Fails fast with `RateLimited` when the gate is
     /// blocked longer than `MAX_GATE_WAIT` or too many requests are queued.
-    async fn throttle(&self) -> Result<()> {
+    async fn throttle(&self) -> Result<Admitted> {
         let now = Instant::now();
         let (admission, shift) = self.reserve_with_shift(now);
         let slot = match admission {
@@ -645,7 +665,11 @@ impl RateLimitState {
             }
         };
         if slot <= now {
-            return Ok(());
+            return Ok(Admitted {
+                slot,
+                shift,
+                sent_at: now,
+            });
         }
         let mut waiter = WaiterGuard {
             state: self,
@@ -657,13 +681,18 @@ impl RateLimitState {
         let mut target = slot;
         loop {
             tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
-            match self.on_wake(&waiter, Instant::now()) {
+            let now = Instant::now();
+            match self.on_wake(&waiter, now) {
                 // A 429, or re-spacing after the queue went overdue, moved
                 // our slot back.
                 Wake::Sleep(next) => target = next,
                 Wake::Go => {
                     waiter.used = true;
-                    return Ok(());
+                    return Ok(Admitted {
+                        slot,
+                        shift,
+                        sent_at: now,
+                    });
                 }
                 // Dropping the guard gives the slot back.
                 Wake::Reject(wait) => return Err(self.rejected(wait)),
@@ -692,15 +721,42 @@ impl RateLimitState {
                 tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
             }
         };
-        tokio::select! {
+        let admitted = tokio::select! {
             biased;
             () = cancelled => return Ok(None),
-            admitted = self.throttle() => admitted?,
-        }
-        if cancel.load(Ordering::Relaxed) {
+            admitted = self.throttle() => admitted,
+        };
+        if !self.settle_admission(admitted, cancel)? {
             return Ok(None);
         }
         self.send_admitted(request).await.map(Some)
+    }
+
+    /// Decide whether to send after `throttle` finished, re-checking `cancel`
+    /// in case it was set meanwhile. Cancellation wins over a gate rejection
+    /// (so callers report cancelled, not failed), and an admitted slot that
+    /// won't be used goes back to the gate.
+    fn settle_admission(&self, admitted: Result<Admitted>, cancel: &AtomicBool) -> Result<bool> {
+        if cancel.load(Ordering::Relaxed) {
+            if let Ok(admitted) = admitted {
+                self.unadmit(&admitted);
+            }
+            return Ok(false);
+        }
+        admitted.map(|_| true)
+    }
+
+    /// Give back an admission that was never used to send, so it doesn't
+    /// space later requests as if it had been. `last_sent` is only rolled
+    /// back if no other request was admitted since; the slot is released like
+    /// a cancelled waiter's, which leaves later reservations in place.
+    fn unadmit(&self, admitted: &Admitted) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.last_sent == Some(admitted.sent_at) {
+            gate.last_sent = gate.prev_sent;
+        }
+        let slot = admitted.slot + gate.shift_total.saturating_sub(admitted.shift);
+        release_slot(&mut gate, slot);
     }
 
     /// Send a request the gate has already admitted.
@@ -2176,6 +2232,83 @@ mod tests {
             Err(NexusError::Http(_))
         ));
         assert!(gate.gate.lock().unwrap().last_sent.is_some());
+    }
+
+    #[test]
+    fn cancel_wins_over_gate_rejection() {
+        let gate = RateLimitState::new();
+        let cancel = AtomicBool::new(true);
+        let rejected = Err(gate.rejected(Duration::from_secs(90)));
+        assert!(matches!(gate.settle_admission(rejected, &cancel), Ok(false)));
+        // Without a cancel the rejection still surfaces.
+        let cancel = AtomicBool::new(false);
+        let rejected = Err(gate.rejected(Duration::from_secs(90)));
+        assert!(matches!(
+            gate.settle_admission(rejected, &cancel),
+            Err(NexusError::RateLimited { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn admission_suppressed_by_cancel_is_given_back() {
+        let gate = RateLimitState::new();
+        let admitted = gate.throttle().await.unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(!gate.settle_admission(Ok(admitted), &cancel).unwrap());
+        {
+            let state = gate.gate.lock().unwrap();
+            assert!(state.last_sent.is_none());
+        }
+        // The next request goes straight through instead of waiting a second.
+        let res = tokio::time::timeout(Duration::from_millis(200), gate.throttle()).await;
+        assert!(matches!(res, Ok(Ok(_))));
+    }
+
+    #[test]
+    fn unadmit_keeps_concurrent_reservations() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        let (admission, shift) = gate.reserve_with_shift(now);
+        assert_eq!(admission, Admission::Go(now));
+        // Another request queued behind the admission before it was dropped.
+        let later = now + Duration::from_millis(10);
+        let next = now + MIN_REQUEST_INTERVAL;
+        assert_eq!(gate.reserve(later), Admission::Go(next));
+        gate.unadmit(&Admitted {
+            slot: now,
+            shift,
+            sent_at: now,
+        });
+        {
+            let state = gate.gate.lock().unwrap();
+            assert!(state.last_sent.is_none());
+            assert_eq!(state.pending.get(&next), Some(&1));
+            assert_eq!(state.next_slot, Some(next + MIN_REQUEST_INTERVAL));
+        }
+        // A new caller still lands after the queued one, never on top of it.
+        assert_eq!(
+            gate.reserve(later),
+            Admission::Go(next + MIN_REQUEST_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn unadmit_keeps_a_newer_send() {
+        let gate = RateLimitState::new();
+        let now = Instant::now();
+        let (admission, shift) = gate.reserve_with_shift(now);
+        assert_eq!(admission, Admission::Go(now));
+        // Another request was admitted and sent after this one.
+        let later = now + MIN_REQUEST_INTERVAL;
+        assert_eq!(gate.reserve(later), Admission::Go(later));
+        gate.unadmit(&Admitted {
+            slot: now,
+            shift,
+            sent_at: now,
+        });
+        let state = gate.gate.lock().unwrap();
+        assert_eq!(state.last_sent, Some(later));
+        assert_eq!(state.next_slot, Some(later + MIN_REQUEST_INTERVAL));
     }
 
     #[tokio::test]
