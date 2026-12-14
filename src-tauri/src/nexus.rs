@@ -390,17 +390,40 @@ struct GateState {
     /// Future slots given back by cancelled waiters, handed out again
     /// before extending the tail so a cancellation doesn't delay others.
     free_slots: BTreeSet<Instant>,
-    /// When the gate last let a request through.
+    /// When the gate last let a request through; always the latest key of
+    /// `recent_sends`.
     last_sent: Option<Instant>,
-    /// `last_sent` before the latest admission, restored if that admission
-    /// is handed back unused.
-    prev_sent: Option<Instant>,
+    /// Recent admission times (time -> count), so handing back any of them,
+    /// in any order, restores `last_sent` to the latest admission that
+    /// remains. Keeps everything within `MIN_REQUEST_INTERVAL` of the newest
+    /// plus the latest one before that; anything older can't affect
+    /// `earliest_send` any more.
+    recent_sends: BTreeMap<Instant, usize>,
 }
 
 impl GateState {
     fn mark_sent(&mut self, now: Instant) {
-        self.prev_sent = self.last_sent;
-        self.last_sent = Some(now);
+        *self.recent_sends.entry(now).or_insert(0) += 1;
+        if let Some(cutoff) = now.checked_sub(MIN_REQUEST_INTERVAL) {
+            let recent = self.recent_sends.split_off(&cutoff);
+            let anchor = self.recent_sends.pop_last();
+            self.recent_sends = recent;
+            if let Some((at, count)) = anchor {
+                self.recent_sends.insert(at, count);
+            }
+        }
+        self.last_sent = self.recent_sends.last_key_value().map(|(&t, _)| t);
+    }
+
+    /// Forget an admission that was never sent.
+    fn unmark_sent(&mut self, sent_at: Instant) {
+        if let Some(count) = self.recent_sends.get_mut(&sent_at) {
+            *count -= 1;
+            if *count == 0 {
+                self.recent_sends.remove(&sent_at);
+            }
+            self.last_sent = self.recent_sends.last_key_value().map(|(&t, _)| t);
+        }
     }
 
     fn remove_pending(&mut self, slot: Instant) {
@@ -747,14 +770,12 @@ impl RateLimitState {
     }
 
     /// Give back an admission that was never used to send, so it doesn't
-    /// space later requests as if it had been. `last_sent` is only rolled
-    /// back if no other request was admitted since; the slot is released like
-    /// a cancelled waiter's, which leaves later reservations in place.
+    /// space later requests as if it had been. `last_sent` falls back to the
+    /// latest admission still standing; the slot is released like a
+    /// cancelled waiter's, which leaves later reservations in place.
     fn unadmit(&self, admitted: &Admitted) {
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if gate.last_sent == Some(admitted.sent_at) {
-            gate.last_sent = gate.prev_sent;
-        }
+        gate.unmark_sent(admitted.sent_at);
         let slot = admitted.slot + gate.shift_total.saturating_sub(admitted.shift);
         release_slot(&mut gate, slot);
     }
@@ -2309,6 +2330,64 @@ mod tests {
         let state = gate.gate.lock().unwrap();
         assert_eq!(state.last_sent, Some(later));
         assert_eq!(state.next_slot, Some(later + MIN_REQUEST_INTERVAL));
+    }
+
+    /// A genuine send, then admissions A and B, both handed back. Returns the
+    /// gate, the genuine send time and A's/B's admissions.
+    fn sent_then_two_admissions() -> (RateLimitState, Instant, Admitted, Admitted) {
+        let gate = RateLimitState::new();
+        let t0 = Instant::now();
+        assert_eq!(gate.reserve(t0), Admission::Go(t0));
+        let mut admitted = Vec::new();
+        for i in 1..=2 {
+            let at = t0 + i * MIN_REQUEST_INTERVAL;
+            let (admission, shift) = gate.reserve_with_shift(at);
+            assert_eq!(admission, Admission::Go(at));
+            admitted.push(Admitted {
+                slot: at,
+                shift,
+                sent_at: at,
+            });
+        }
+        let b = admitted.pop().unwrap();
+        let a = admitted.pop().unwrap();
+        (gate, t0, a, b)
+    }
+
+    #[test]
+    fn unadmit_in_admission_order_restores_the_real_last_send() {
+        let (gate, t0, a, b) = sent_then_two_admissions();
+        gate.unadmit(&a);
+        assert_eq!(gate.gate.lock().unwrap().last_sent, Some(b.sent_at));
+        gate.unadmit(&b);
+        assert_eq!(gate.gate.lock().unwrap().last_sent, Some(t0));
+        // Spacing comes from the real send only: the next caller goes now.
+        let now = t0 + 2 * MIN_REQUEST_INTERVAL;
+        assert_eq!(gate.reserve(now), Admission::Go(now));
+    }
+
+    #[test]
+    fn unadmit_in_reverse_order_restores_the_real_last_send() {
+        let (gate, t0, a, b) = sent_then_two_admissions();
+        gate.unadmit(&b);
+        assert_eq!(gate.gate.lock().unwrap().last_sent, Some(a.sent_at));
+        gate.unadmit(&a);
+        assert_eq!(gate.gate.lock().unwrap().last_sent, Some(t0));
+        let now = t0 + 2 * MIN_REQUEST_INTERVAL;
+        assert_eq!(gate.reserve(now), Admission::Go(now));
+    }
+
+    #[test]
+    fn unadmit_keeps_a_live_send_between_cancelled_admissions() {
+        let (gate, _, a, b) = sent_then_two_admissions();
+        // C is admitted and really sent after B.
+        let c = b.sent_at + MIN_REQUEST_INTERVAL;
+        assert_eq!(gate.reserve(c), Admission::Go(c));
+        gate.unadmit(&a);
+        gate.unadmit(&b);
+        let state = gate.gate.lock().unwrap();
+        assert_eq!(state.last_sent, Some(c));
+        assert_eq!(state.next_slot, Some(c + MIN_REQUEST_INTERVAL));
     }
 
     #[tokio::test]
