@@ -1208,6 +1208,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::mods::file_exists,
             commands::mods::get_bottles,
             commands::mods::get_games,
             commands::mods::get_all_games,
