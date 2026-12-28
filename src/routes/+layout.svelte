@@ -274,6 +274,11 @@
     }
     function handleGlobalError(event: ErrorEvent) {
       const msg = event.error?.message || event.message || 'Unknown error';
+      // Benign browser warning: fired when a ResizeObserver callback resizes what it
+      // observes and can't deliver all notifications in one frame ("ResizeObserver loop
+      // limit exceeded" / "...completed with undelivered notifications"). It is not an
+      // error — ignore it rather than surfacing a scary toast / Sentry event.
+      if (msg.startsWith('ResizeObserver loop')) return;
       console.error('[Unhandled Error]', event.error || event.message);
       showError(`Unhandled error: ${msg}`);
       captureError(event.error instanceof Error ? event.error : msg, { source: 'window.onerror' });

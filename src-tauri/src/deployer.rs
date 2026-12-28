@@ -1992,6 +1992,22 @@ pub fn restore_missing_files(
         let staging_dir = Path::new(&entry.staging_path);
         let src = staging_dir.join(&entry.relative_path);
         let dst = deploy_base(&entry.deploy_target, data_dir, game_path).join(&entry.relative_path);
+        // Intentionally disabled by the Wine-incompatible-plugin guard, which renames the
+        // deployed (and staged) copy to `<name>.disabled` (e.g. CrashLogger.dll, whose VEH
+        // handler CTDs under Wine). The file is absent from Data on purpose, not damaged, so
+        // don't flag it as unrecoverable and tell the user to reinstall the mod.
+        let disabled_marker = {
+            let mut p = dst.clone().into_os_string();
+            p.push(".disabled");
+            PathBuf::from(p)
+        };
+        if disabled_marker.exists() {
+            info!(
+                "Self-heal: {} is intentionally disabled (Wine-incompatible plugin) — skipping",
+                entry.relative_path
+            );
+            continue;
+        }
         if entry.staging_path.is_empty() || !src.is_file() {
             report.unrecoverable.push(entry.relative_path.clone());
             continue;
@@ -3153,6 +3169,37 @@ mod tests {
         assert!(report.unrecoverable.is_empty());
         assert_eq!(fs::read(data_dir.join("b.esp")).unwrap(), b"b");
         assert_eq!(db.get_deployment_paths_for_mod(mod_id).unwrap().len(), 3);
+    }
+
+    // Bug #24: the Wine-incompatible-plugin guard renames a deployed plugin to
+    // `<name>.disabled`; self-heal must not then treat it as a missing/unrecoverable
+    // managed file and tell the user to reinstall the mod.
+    #[test]
+    fn self_heal_skips_intentionally_disabled_wine_plugins() {
+        let (db, tmp, _, data_dir) = setup();
+        let (mod_id, staging) = add_test_mod(
+            &db,
+            &staging_root(&tmp),
+            "CrashLogger",
+            0,
+            &[("SKSE/Plugins/CrashLogger.dll", b"dll")],
+        );
+        let files = crate::staging::list_staging_files(&staging).unwrap();
+        deploy_mod(&db, "skyrimse", "Gaming", mod_id, &staging, &data_dir, &files, "data").unwrap();
+
+        // Simulate the guard disabling the deployed copy.
+        let deployed = data_dir.join("SKSE/Plugins/CrashLogger.dll");
+        fs::rename(&deployed, deployed.with_extension("dll.disabled")).unwrap();
+
+        let report =
+            restore_missing_files(&db, "skyrimse", "Gaming", &data_dir, &data_dir).unwrap();
+        assert_eq!(report.missing, 1, "the file is absent from Data");
+        assert!(report.restored.is_empty(), "must not restore an intentionally-disabled plugin");
+        assert!(
+            report.unrecoverable.is_empty(),
+            "intentionally-disabled plugin must not be flagged unrecoverable"
+        );
+        let _ = mod_id;
     }
 
     #[test]
