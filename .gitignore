@@ -80,3 +80,6 @@ playwright-report/
 test-results/
 DMG Arrow.svg
 corkscrew-state.png
+
+# Bundled 7-Zip binary (fetched by scripts/fetch-7zz.sh, not committed)
+src-tauri/binaries/7zz-*

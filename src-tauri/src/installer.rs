@@ -788,11 +788,38 @@ fn extract_zip_impl(
     Ok(extracted)
 }
 
-/// Find a native `7z` / `7zz` / `7za` binary on the system.
+/// Locate the 7-Zip (`7zz`) binary Corkscrew bundles as a Tauri sidecar.
 ///
-/// Checks well-known Homebrew and distro paths before falling back to a
-/// bare `$PATH` lookup.  Returns `None` if no binary is found.
+/// Tauri places external binaries next to the main executable in the packaged
+/// app (macOS: `Corkscrew.app/Contents/MacOS/7zz`; Linux: alongside the
+/// binary). We resolve it relative to `current_exe` so no Tauri `AppHandle` is
+/// needed this deep in the installer. Returns `None` in `tauri dev` / `cargo
+/// run` builds (where the sidecar isn't staged), so extraction then falls back
+/// to a system `7z` or the pure-Rust decoder.
+fn bundled_7zz() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    // Candidate locations across packaging layouts.
+    let candidates = [
+        exe_dir.join("7zz"),                        // next to the binary (macOS .app MacOS/, Linux)
+        exe_dir.join("../Resources/7zz"),           // macOS Resources fallback
+        exe_dir.join("../Resources/resources/7zz"), // macOS resources/ fallback
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Find a native `7z` / `7zz` / `7za` binary.
+///
+/// Prefers the `7zz` binary Corkscrew bundles as a sidecar, then well-known
+/// Homebrew and distro paths, then a bare `$PATH` lookup. Returns `None` if no
+/// binary is found.
 fn find_native_7z() -> Option<PathBuf> {
+    // Prefer the bundled sidecar: it is always present in a packaged build, so
+    // fast native extraction works out of the box even with no system 7-Zip.
+    if let Some(bundled) = bundled_7zz() {
+        return Some(bundled);
+    }
+
     // Candidates in priority order: 7zz (latest official), 7z (p7zip), 7za (standalone)
     let names = ["7zz", "7z", "7za"];
 
