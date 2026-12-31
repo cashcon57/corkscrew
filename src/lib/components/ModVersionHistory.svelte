@@ -34,7 +34,7 @@
     if (!game) return;
     loading = true;
     try {
-      versions = await listModVersions(mod.id);
+      versions = (await listModVersions(mod.id)) ?? [];
     } catch (e: unknown) {
       showError(`Failed to load version history: ${e}`);
     } finally {

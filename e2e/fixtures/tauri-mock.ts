@@ -176,6 +176,10 @@ export async function injectTauriMock(
       case "chat_get_history": return [];
       case "chat_clear_history": return null;
 
+      case "get_mod_dependencies": return [];
+      case "get_mod_dependents": return [];
+      case "list_mod_versions_cmd": return [];
+
       // Default: return null (safe for most optional data)
       default:
         return null;

@@ -81,7 +81,7 @@
     detailDepsLoading = true;
     Promise.all([getModDependencies(m.id), getModDependents(m.id)])
       .then(([deps, dependents]) => {
-        if (mod.id === m.id) { detailDeps = deps; detailDependents = dependents; }
+        if (mod.id === m.id) { detailDeps = deps ?? []; detailDependents = dependents ?? []; }
       })
       .catch((err) => console.error('Failed to load mod dependencies:', err))
       .finally(() => { detailDepsLoading = false; });
