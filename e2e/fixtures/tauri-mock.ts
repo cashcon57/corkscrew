@@ -72,7 +72,7 @@ export async function injectTauriMock(
 
   const CONFIG = {
     has_completed_setup: true,
-    telemetry_consent: "granted",
+    telemetry_consent: "denied",
     last_known_version: "0.9.43",
     download_dir: "/Users/test/Downloads/Corkscrew",
     disable_game_fixes: "false",
@@ -144,6 +144,11 @@ export async function injectTauriMock(
       case "get_available_disk_space": return 50000000000;
       case "get_conflicts": return [];
       case "toggle_mod": return null;
+      case "get_mod_detail": {
+        const m = MODS.find(m => m.id === (args && args.modId));
+        return m ? { ...m, installed_files: [], fomod_selections: null } : null;
+      }
+      case "list_mod_versions_cmd": return [];
       case "get_deployment_stats": return { total_files: 172, deployed_files: 172, missing_files: 0, orphaned_files: 0 };
 
       // Settings
