@@ -1428,7 +1428,7 @@ export async function saveModVersion(
 export async function listModVersions(
   modId: number
 ): Promise<ModVersion[]> {
-  return invoke("list_mod_versions_cmd", { modId });
+  return (await invoke<ModVersion[] | null>("list_mod_versions_cmd", { modId })) ?? [];
 }
 
 export async function rollbackModVersion(
@@ -1938,11 +1938,11 @@ export async function removeModDependency(depId: number): Promise<void> {
 }
 
 export async function getModDependencies(modId: number): Promise<ModDependency[]> {
-  return invoke("get_mod_dependencies", { modId });
+  return (await invoke<ModDependency[] | null>("get_mod_dependencies", { modId })) ?? [];
 }
 
 export async function getModDependents(modId: number): Promise<ModDependency[]> {
-  return invoke("get_mod_dependents", { modId });
+  return (await invoke<ModDependency[] | null>("get_mod_dependents", { modId })) ?? [];
 }
 
 export async function checkDependencyIssues(
