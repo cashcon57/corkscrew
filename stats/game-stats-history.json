@@ -109,5 +109,116 @@
         "tier": "Standard"
       }
     ]
+  },
+  {
+    "date": "2027-01-02",
+    "supported_count": 85,
+    "gap_count": 145,
+    "total_supported_mods": 838173,
+    "total_gap_mods": 284540,
+    "top_gaps": [
+      {
+        "name": "Helldivers 2",
+        "domain": "helldivers2",
+        "mods": 14881
+      },
+      {
+        "name": "Marvel Rivals",
+        "domain": "marvelrivals",
+        "mods": 11436
+      },
+      {
+        "name": "Mount & Blade II: Bannerlord",
+        "domain": "mountandblade2bannerlord",
+        "mods": 10954
+      },
+      {
+        "name": "Star Wars: Battlefront II (2017)",
+        "domain": "starwarsbattlefront22017",
+        "mods": 10052
+      },
+      {
+        "name": "Elden Ring",
+        "domain": "eldenring",
+        "mods": 8307
+      },
+      {
+        "name": "Red Dead Redemption 2",
+        "domain": "reddeadredemption2",
+        "mods": 7186
+      },
+      {
+        "name": "Resident Evil 4 (2023)",
+        "domain": "residentevil42023",
+        "mods": 6393
+      },
+      {
+        "name": "Ready or Not",
+        "domain": "readyornot",
+        "mods": 6026
+      },
+      {
+        "name": "My Summer Car",
+        "domain": "mysummercar",
+        "mods": 5782
+      },
+      {
+        "name": "Marvel's Spider-Man Remastered",
+        "domain": "marvelsspidermanremastered",
+        "mods": 4572
+      }
+    ],
+    "top_supported": [
+      {
+        "name": "Skyrim Special Edition",
+        "mods": 150077,
+        "tier": "Full"
+      },
+      {
+        "name": "Skyrim VR",
+        "mods": 150077,
+        "tier": "Standard"
+      },
+      {
+        "name": "Fallout 4",
+        "mods": 79792,
+        "tier": "Full"
+      },
+      {
+        "name": "Fallout 4 VR",
+        "mods": 79792,
+        "tier": "Standard"
+      },
+      {
+        "name": "Skyrim",
+        "mods": 73344,
+        "tier": "Standard"
+      },
+      {
+        "name": "Fallout: New Vegas",
+        "mods": 43193,
+        "tier": "Standard"
+      },
+      {
+        "name": "Stardew Valley",
+        "mods": 37148,
+        "tier": "Standard"
+      },
+      {
+        "name": "The Elder Scrolls IV: Oblivion",
+        "mods": 33741,
+        "tier": "Standard"
+      },
+      {
+        "name": "Cyberpunk 2077",
+        "mods": 30112,
+        "tier": "Standard"
+      },
+      {
+        "name": "Baldur's Gate 3",
+        "mods": 21682,
+        "tier": "Standard"
+      }
+    ]
   }
 ]
